@@ -17,11 +17,11 @@
 ## Install
 
 ```bash
-# Try directly in Pi
-pi -e /path/to/pi-lcm-v2/index.ts
+# Install from npm
+pi install npm:pi-lcm-v2
 
-# Or install as a Pi package
-pi install /path/to/pi-lcm-v2
+# Or try directly from a local checkout
+pi -e /path/to/pi-lcm-v2/index.ts
 ```
 
 > Do not enable both `pi-lcm` v1 and `pi-lcm-v2` simultaneously (both share the `"lcm"` settings key and `~/.pi/agent/lcm` database directory for seamless drop-in migration).
@@ -49,6 +49,27 @@ pi install /path/to/pi-lcm-v2
   }
 }
 ```
+
+### Settings Reference (`/lcm-settings`)
+
+| TUI Label | `settings.json` key | Default | Description |
+| :--- | :--- | :--- | :--- |
+| **Scope** | *(panel only)* | `Global` | Save target: global (`~/.pi/agent/settings.json`) or project (`.pi/settings.json` for trusted projects). |
+| **Enabled** | `enabled` | `true` | Enable or completely disable LCM. |
+| **Auto Compact** | `autoCompactEnabled` | `true` | Built-in boundary auto-compaction on `turn_end` / `agent_before_settle`. |
+| **Auto Tokens** | `autoCompactTokens` | `140000` | Fixed token threshold for auto-compaction (`0` = off). Keeps context compact on both 256K and 1M models. |
+| **Auto %** | `autoCompactPercent` | `0` (`Off`) | Optional % of `contextWindow` (`0` = off). Effective threshold is `min(autoCompactTokens, autoCompactPercent * window, window - reserveTokens)`. |
+| **Chunk Size** | `leafChunkTokens` | `24000` | Target tokens per leaf (`D0`) summarization chunk. Larger chunks = fewer LLM calls. |
+| **Workers** | `leafPassConcurrency` | `1` | Parallel leaf summarization workers (`1` is ideal for local GPUs; `2–4` for cloud APIs). |
+| **Sum MaxTok** | `summarizerMaxTokens` | `4096` | Max output tokens per summarizer call (includes headroom for thinking models, with a single protective retry up to `8192`). |
+| **Condense At** | `condensationThreshold` | `6` | Number of unconsumed summaries at one depth before condensing into the next depth (`D0 → D1 → D2…`). |
+| **Max Depth** | `maxDepth` | `5` | Maximum DAG hierarchy depth (`D0..D5`). |
+| **Summary Cap** | `maxSummaryTokens` | `8000` | Token budget for the assembled compaction summary injected into Pi context (including reserved `Summary IDs for Drill-Down`). |
+| **Min Msgs** | `minMessagesForCompaction` | `10` | Minimum uncompacted messages before cut point to trigger DAG compaction (large `toolResult`s can still trigger via token threshold). |
+| **Debug** | `debugMode` | `false` | Verbose notifications and diagnostics. |
+| *(JSON only)* | `compactionModels` | `[]` | Optional explicit summarizer model fallback chain (`[]` = strictly active session model, zero external leaks). |
+| *(JSON only)* | `toolResultMaxChars` | `14336` | Smart `head + tail` truncation threshold (in chars) for giant `toolResult` / `bashExecution` payloads. |
+| *(JSON only)* | `userAssistantMaxChars` | `65536` | Safety ceiling (in chars) for `user` / `assistant` messages in summarizer prompts. |
 
 Environment overrides: `LCM_ENABLED`, `LCM_DB_DIR`, `LCM_AUTO_COMPACT`, `LCM_AUTO_COMPACT_TOKENS`, `LCM_AUTO_COMPACT_PERCENT`, `LCM_RESERVE_TOKENS`, `LCM_LEAF_CHUNK_TOKENS`, `LCM_LEAF_CONCURRENCY`, `LCM_SUMMARIZER_MAX_TOKENS`, `LCM_TOOL_RESULT_MAX_CHARS`, `LCM_USER_ASSISTANT_MAX_CHARS`, `LCM_COMPACTION_MODELS`, `LCM_CONDENSATION_THRESHOLD`, `LCM_MAX_DEPTH`, `LCM_MAX_SUMMARY_TOKENS`, `LCM_MIN_MESSAGES`, `LCM_DEBUG`.
 
