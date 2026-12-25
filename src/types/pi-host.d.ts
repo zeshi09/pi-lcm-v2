@@ -356,7 +356,13 @@ declare module "@earendil-works/pi-coding-agent" {
     registerTool(definition: ToolDefinition<any, any>): void;
     registerCommand(
       name: string,
-      command: { description: string; handler: (args: string | undefined, ctx: ExtensionContext) => any },
+      command: {
+        description: string;
+        getArgumentCompletions?: (
+          argumentPrefix: string,
+        ) => Array<{ value: string; label: string; description?: string }> | null;
+        handler: (args: string | undefined, ctx: ExtensionContext) => any;
+      },
     ): void;
     getSettings?(): Record<string, any>;
   }

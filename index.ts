@@ -233,8 +233,21 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool(createLcmDescribeTool(getStore, getConversationId));
   pi.registerTool(createLcmExpandTool(getStore, getConversationId));
 
+  const LCM_SUBCOMMANDS = [
+    { value: "stats", label: "stats", description: "Show DB stats, active threshold, and summarizer route" },
+    { value: "tree", label: "tree", description: "Show DAG summary tree by depth" },
+    { value: "compact", label: "compact", description: "Trigger manual compaction" },
+    { value: "settings", label: "settings", description: "Open interactive LCM settings panel" },
+    { value: "help", label: "help", description: "Show LCM command list" },
+  ];
+
   pi.registerCommand("lcm", {
     description: "Lossless Context Management v2: stats, tree, compact, settings",
+    getArgumentCompletions: (argumentPrefix: string) => {
+      const prefix = argumentPrefix.trim().toLowerCase();
+      const filtered = LCM_SUBCOMMANDS.filter((item) => item.value.startsWith(prefix));
+      return filtered.length > 0 ? filtered : null;
+    },
     handler: async (args, ctx) => {
       const sub = args?.trim().split(/\s+/)[0];
       if (sub === "settings") {

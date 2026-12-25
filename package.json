@@ -1,6 +1,6 @@
 {
   "name": "pi-lcm-v2",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Lossless Context Management v2 for Pi — zero-dependency node:sqlite DAG summarization with built-in auto-compaction",
   "type": "module",
   "license": "MIT",

@@ -15,6 +15,18 @@ const bold = (s: string) => `\x1b[1m${s}\x1b[22m`;
 const green = (s: string) => `\x1b[32m${s}\x1b[39m`;
 const cyan = (s: string) => `\x1b[36m${s}\x1b[39m`;
 const red = (s: string) => `\x1b[31m${s}\x1b[39m`;
+const border = (s: string) => `\x1b[2m\x1b[36m${s}\x1b[39m\x1b[22m`;
+
+const ANSI_RE = /\x1b\[[0-9;]*m/g;
+function visLen(s: string): number {
+  return s.replace(ANSI_RE, "").length;
+}
+
+function padRightVisible(s: string, width: number): string {
+  const truncated = truncateToWidth(s, width);
+  const pad = Math.max(0, width - visLen(truncated));
+  return truncated + " ".repeat(pad);
+}
 
 interface SettingRow {
   key: keyof LcmConfig;
@@ -69,46 +81,68 @@ export class LcmSettingsPanel {
   render(width: number): string[] {
     if (this.cl && this.cw === width) return this.cl;
 
-    const w = Math.max(24, Math.min(width, 68));
-    const t = (s: string) => truncateToWidth(s, w);
-    const lines: string[] = [];
-    const { config, stats, scope } = this.deps;
+    const boxW = Math.max(36, Math.min(width, 62));
+    const innerW = boxW - 4; // "│ " + content + " │"
     const lw = 14;
+    const { config, stats, scope } = this.deps;
 
-    lines.push(t(`  ${bold("pi-lcm-v2")} ${dim("settings")}`));
-    lines.push(t(dim("  " + "\u2500".repeat(Math.min(w - 4, 44)))));
+    const rowLine = (content: string) =>
+      `${border("│")} ${padRightVisible(content, innerW)} ${border("│")}`;
+    const divider = () => border(`├${"─".repeat(boxW - 2)}┤`);
 
-    if (stats) {
-      lines.push(t(dim(`  ${stats.messages}m ${stats.summaries}s D${stats.maxDepth}`)));
-    }
-    lines.push("");
+    // Top border with title & live stats badge
+    const titleText = ` ${bold("pi-lcm-v2")} ${dim("settings")} `;
+    const statsText = stats ? ` ${dim(`${stats.messages}m ${stats.summaries}s D${stats.maxDepth}`)} ` : "";
+    const topFill = Math.max(1, boxW - 4 - visLen(titleText) - visLen(statsText));
+    const topBorder =
+      border("╭─") + titleText + border("─".repeat(topFill)) + statsText + border("─╮");
 
+    // Bottom border with keybinding legend
+    const footerText = ` ${dim("enter toggle · ←/→ adjust · esc close")} `;
+    const bottomFill = Math.max(1, boxW - 3 - visLen(footerText));
+    const bottomBorder =
+      border("╰─") + footerText + border("─".repeat(bottomFill) + "╯");
+
+    const lines: string[] = [];
+    lines.push(topBorder);
+
+    // Scope row
     const scopeSel = this.row === SCOPE_ROW;
-    const scopePfx = scopeSel ? cyan("  > ") : "    ";
+    const scopePfx = scopeSel ? cyan("▸ ") : "  ";
+    const scopeLabel = (scopeSel ? bold("Scope") : "Scope") + " ".repeat(Math.max(1, lw - 5));
     const scopeVal = scope === "project" ? green("Project") : cyan("Global");
     const scopeHint = scopeSel
       ? this.deps.projectTrusted
-        ? dim(" [enter]")
-        : dim(" [untrusted project]")
+        ? dim("  [enter]")
+        : dim("  [untrusted project]")
       : "";
-    lines.push(t(`${scopePfx}${"Scope".padEnd(lw)}${scopeVal}${scopeHint}`));
-    lines.push(t(dim("  " + "\u2500".repeat(Math.min(w - 4, 44)))));
+    lines.push(rowLine(`${scopePfx}${scopeLabel}${scopeVal}${scopeHint}`));
+    lines.push(divider());
+
+    // Setting rows
+    let activeDescription =
+      scope === "project"
+        ? "Saved to .pi/settings.json for this project"
+        : "Saved to ~/.pi/agent/settings.json globally";
 
     for (let i = 0; i < ROWS.length; i++) {
       const s = ROWS[i]!;
       const sel = this.row === FIRST_SETTING_ROW + i;
-      const pfx = sel ? cyan("  > ") : "    ";
-      const label = s.label.padEnd(lw);
+      const pfx = sel ? cyan("▸ ") : "  ";
+      const labelPad = " ".repeat(Math.max(1, lw - s.label.length));
+      const label = (sel ? bold(s.label) : s.label) + labelPad;
       const val = this.fmtVal(s, (config as any)[s.key]);
       const hint = sel ? this.hint(s) : "";
-      lines.push(t(`${pfx}${label}${val}${hint}`));
+      lines.push(rowLine(`${pfx}${label}${val}${hint}`));
       if (sel) {
-        lines.push(t(`      ${dim(s.description)}`));
+        activeDescription = s.description;
       }
     }
 
-    lines.push("");
-    lines.push(t(dim("  enter toggle  < > adjust  esc close")));
+    // Fixed description bar (panel height stays stable while navigating)
+    lines.push(divider());
+    lines.push(rowLine(dim(activeDescription)));
+    lines.push(bottomBorder);
 
     this.cl = lines;
     this.cw = width;
@@ -195,8 +229,16 @@ export class LcmSettingsPanel {
     return cyan(String(n));
   }
 
+  private fmtBound(s: SettingRow, n: number): string {
+    if (s.format === "tokens") {
+      return n === 0 ? "0" : `${(n / 1000).toFixed(n % 1000 === 0 ? 0 : 1)}K`;
+    }
+    if (s.format === "percent") return `${n}%`;
+    return String(n);
+  }
+
   private hint(s: SettingRow): string {
-    if (s.type === "boolean") return dim(" [enter]");
-    return dim(` [< > ${s.min}-${s.max}]`);
+    if (s.type === "boolean") return dim("  [enter]");
+    return dim(`  [←/→ ${this.fmtBound(s, s.min ?? 0)}–${this.fmtBound(s, s.max ?? 0)}]`);
   }
 }

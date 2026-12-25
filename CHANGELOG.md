@@ -2,6 +2,12 @@
 
 All notable changes to `pi-lcm-v2` are documented in this file.
 
+## [0.2.1] — 2026-12-26
+
+### Improved
+- `/lcm-settings` TUI overlay: rounded box border (`╭─...─╯`), opaque full-width padding, stats badge in header, fixed bottom description bar (no height jump), and human-readable range hints (`0–500K`, `0–95%`).
+- Added argument autocomplete (`getArgumentCompletions`) for `/lcm` subcommands (`stats`, `tree`, `compact`, `settings`, `help`).
+
 ## [0.2.0] — 2026-12-25
 
 ### Added
