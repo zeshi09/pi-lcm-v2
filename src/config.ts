@@ -75,7 +75,7 @@ export function getDefaultConfig(): LcmConfig {
     reserveTokens: 16384,
     leafChunkTokens: 24000,
     leafPassConcurrency: 1,
-    summarizerMaxTokens: 4096,
+    summarizerMaxTokens: 8192,
     toolResultMaxChars: 14336,
     userAssistantMaxChars: 65536,
     compactionModels: [],

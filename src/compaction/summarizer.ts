@@ -5,7 +5,7 @@
  * - Uses ctx.modelRegistry.streamSimple() so keyless local providers (llama.cpp, Ollama, vLLM),
  *   OAuth, custom headers, and pi.registerProvider() all work seamlessly.
  * - Minimizes thinking/reasoning tokens via clampThinkingLevel(model, "off").
- * - Applies summarizerMaxTokens (default 4096) with a single protective retry up to 8192
+ * - Applies summarizerMaxTokens (default 8192) with a single protective retry up to 16384
  *   ONLY when stopReason === "length" or empty text after non-empty thinking.
  * - Immediately rejects error / aborted / toolCall responses without retrying.
  */

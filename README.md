@@ -9,7 +9,7 @@
 1. **Zero native dependencies (`node:sqlite` + FTS5)** — Replaces `better-sqlite3` with Node.js built-in `node:sqlite` (`DatabaseSync`, Node `>=22.19.0`). `pi install` produces zero `node-gyp` / `install-scripts` warnings.
 2. **Built-in boundary auto-compaction** — Triggers at `min(autoCompactTokens, optional %, contextWindow - reserveTokens)` (default `140000` tokens) on clean `turn_end` and `agent_before_settle` boundaries using Pi's `CompactionEntryDraft` (without aborting multi-turn loops), with strict `firstKeptEntryId` validation and token hysteresis against compaction loops.
 3. **Smart prompt serialization (no blind 2,000-char cut)** — User and assistant messages are preserved intact (up to 64 KB safety ceiling); giant `toolResult` / `bashExecution` outputs (`> 14 KB`) use line-aware `head + tail` with explicit `msg_id` markers pointing to paginated `lcm_grep(message_id, offset, max_chars)`.
-4. **Fast & private summarization** — Defaults to `compactionModels: []` (strictly uses the current session model/route; external models are opt-in only), `leafChunkTokens: 24000`, `leafPassConcurrency: 1`, minimal thinking/reasoning via `clampThinkingLevel`, `summarizerMaxTokens: 4096`, and a single protective retry up to `8192` if a thinking model exhausts tokens before emitting summary text.
+4. **Fast & private summarization** — Defaults to `compactionModels: []` (strictly uses the current session model/route; external models are opt-in only), `leafChunkTokens: 24000`, `leafPassConcurrency: 1`, minimal thinking/reasoning via `clampThinkingLevel`, `summarizerMaxTokens: 8192`, and a single protective retry up to `16384` if a thinking model exhausts tokens before emitting summary text.
    - *Note on virtual router models:* if your active session model is a Pi virtual router model, `streamSimple` follows that model's configured routing.
 5. **Active DAG frontier + guaranteed Drill-Down budget** — `assembler.ts` builds narrative from all unconsumed frontier nodes across depths (no missing history before D1 condensation) and reserves a guaranteed token budget for `### Summary IDs for Drill-Down` (`id`, `D<depth>`, `seq from–to`, short topic) so the model can always call `lcm_expand(id)`.
 6. **Lossless V3 deduplication** — Primary dedup by `entry_id` + full SHA-256 `dedup_hash` including `toolCallId` so parallel `toolResult` calls in the same millisecond are never dropped. Automatic V2 → V3 migration preserves existing `~/.pi/agent/lcm` databases.
@@ -37,7 +37,7 @@ pi -e /path/to/pi-lcm-v2/index.ts
     "autoCompactPercent": 0,
     "leafChunkTokens": 24000,
     "leafPassConcurrency": 1,
-    "summarizerMaxTokens": 4096,
+    "summarizerMaxTokens": 8192,
     "toolResultMaxChars": 14336,
     "userAssistantMaxChars": 65536,
     "compactionModels": [],
@@ -61,7 +61,7 @@ pi -e /path/to/pi-lcm-v2/index.ts
 | **Auto %** | `autoCompactPercent` | `0` (`Off`) | Optional % of `contextWindow` (`0` = off). Effective threshold is `min(autoCompactTokens, autoCompactPercent * window, window - reserveTokens)`. |
 | **Chunk Size** | `leafChunkTokens` | `24000` | Target tokens per leaf (`D0`) summarization chunk. Larger chunks = fewer LLM calls. |
 | **Workers** | `leafPassConcurrency` | `1` | Parallel leaf summarization workers (`1` is ideal for local GPUs; `2–4` for cloud APIs). |
-| **Sum MaxTok** | `summarizerMaxTokens` | `4096` | Max output tokens per summarizer call (includes headroom for thinking models, with a single protective retry up to `8192`). |
+| **Sum MaxTok** | `summarizerMaxTokens` | `8192` | Max output tokens per summarizer call (includes headroom for thinking models, with a single protective retry up to `16384`). |
 | **Condense At** | `condensationThreshold` | `6` | Number of unconsumed summaries at one depth before condensing into the next depth (`D0 → D1 → D2…`). |
 | **Max Depth** | `maxDepth` | `5` | Maximum DAG hierarchy depth (`D0..D5`). |
 | **Summary Cap** | `maxSummaryTokens` | `8000` | Token budget for the assembled compaction summary injected into Pi context (including reserved `Summary IDs for Drill-Down`). |

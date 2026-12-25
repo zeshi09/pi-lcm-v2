@@ -2,6 +2,11 @@
 
 All notable changes to `pi-lcm-v2` are documented in this file.
 
+## [0.2.3] — 2026-12-26
+
+### Changed
+- Increased default `summarizerMaxTokens` from `4096` to `8192` (with protective retry up to `16384`) for extra headroom on local and cloud thinking models.
+
 ## [0.2.2] — 2026-12-26
 
 ### Improved

@@ -50,7 +50,7 @@ describe("Summarizer (privacy, thinking control, maxTokens & protective retry)",
   it("defaults to compactionModels: [] and calls ONLY ctx.model (zero external models)", async () => {
     const config = getDefaultConfig();
     expect(config.compactionModels).toEqual([]);
-    expect(config.summarizerMaxTokens).toBe(4096);
+    expect(config.summarizerMaxTokens).toBe(8192);
     expect(config.leafChunkTokens).toBe(24000);
     expect(config.leafPassConcurrency).toBe(1);
 
@@ -89,7 +89,7 @@ describe("Summarizer (privacy, thinking control, maxTokens & protective retry)",
     expect(res.text).toBe("Concise local summary.");
     expect(res.modelId).toBe("local-llama/qwen3-32b");
     expect(calls).toHaveLength(1);
-    expect(calls[0]!.options?.maxTokens).toBe(4096);
+    expect(calls[0]!.options?.maxTokens).toBe(8192);
     expect(calls[0]!.options?.cacheRetention).toBe("none");
     // Model supports "off", so reasoning is undefined (explicitly disabled in Pi adapters)
     expect(calls[0]!.options?.reasoning).toBeUndefined();
@@ -183,9 +183,9 @@ describe("Summarizer (privacy, thinking control, maxTokens & protective retry)",
     expect(res.text).toBe("Recovered summary after higher cap.");
     expect(res.retried).toBe(true);
     expect(calls).toHaveLength(2);
-    expect(calls[0]!.options?.maxTokens).toBe(4096);
-    expect(calls[1]!.options?.maxTokens).toBe(8192);
-    expect(res.usage?.output).toBe(4096 + 1200);
+    expect(calls[0]!.options?.maxTokens).toBe(8192);
+    expect(calls[1]!.options?.maxTokens).toBe(16384);
+    expect(res.usage?.output).toBe(8192 + 1200);
   });
 
   it("does NOT retry on stopReason='error' or 'aborted' or toolCall", async () => {
