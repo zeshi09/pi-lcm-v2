@@ -762,6 +762,19 @@ describe("Second-audit regressions (mixed /tree chunks, fork, redaction, ReDoS m
     ];
 
     expect(findCurrentTaskPrompt(branch, 2)).toBeUndefined();
+
+    // Also returns undefined when cut lands mid-turn-1 while turn-2's active user prompt is already in kept tail
+    const multiTurnBranch: SessionEntry[] = [
+      { id: "u1", parentId: null, type: "message", message: { role: "user", content: "FIRST_FINISHED_PROMPT", timestamp: 1 } },
+      { id: "a1", parentId: "u1", type: "message", message: { role: "assistant", content: [{ type: "text", text: "Step 1" }], timestamp: 2 } },
+      { id: "a2", parentId: "a1", type: "message", message: { role: "assistant", content: [{ type: "text", text: "Step 2" }], timestamp: 3 } },
+      { id: "u2", parentId: "a2", type: "message", message: { role: "user", content: "SECOND_ACTIVE_PROMPT", timestamp: 4 } },
+      { id: "a3", parentId: "u2", type: "message", message: { role: "assistant", content: [{ type: "text", text: "Working on 2nd..." }], timestamp: 5 } },
+    ];
+    // cutIdx = 2 (a2) is before u2 (index 3) -> active prompt u2 is already kept verbatim -> no Current Task
+    expect(findCurrentTaskPrompt(multiTurnBranch, 2)).toBeUndefined();
+    // cutIdx = 4 (a3) is after u2 (index 3) -> active prompt u2 was cut off -> Current Task = u2
+    expect(findCurrentTaskPrompt(multiTurnBranch, 4)).toBe("SECOND_ACTIVE_PROMPT");
   });
 });
 

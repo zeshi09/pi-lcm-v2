@@ -132,31 +132,22 @@ function isCutIndexSafe(branchEntries: SessionEntry[], idx: number): boolean {
 }
 
 /**
- * Find the latest user message prompt strictly before `cutIdx` across the entire branch
- * (even before `scanStart`) so `### Current Task` survives the 2nd+ compaction of a long turn.
+ * Find the latest non-empty user message on the active branch and return it ONLY if
+ * it was cut off strictly before `cutIdx`.
+ * - Survives 2nd+ compactions of a single long turn (when the active user prompt is far before `cutIdx`).
+ * - Returns `undefined` whenever the latest user prompt is already kept verbatim in the tail (`>= cutIdx`),
+ *   preventing an older completed prompt from resurfacing as `### Current Task`.
  */
 export function findCurrentTaskPrompt(
   branchEntries: SessionEntry[],
   cutIdx: number,
 ): string | undefined {
-  // If the first context-visible entry at or after cutIdx is a user message (even if cutIdx
-  // itself landed on metadata like custom/model_change), this is a clean turn boundary —
-  // the new user task is already kept verbatim in the tail.
-  for (let i = cutIdx; i < branchEntries.length; i++) {
-    const entry = branchEntries[i]!;
-    if (entry.type === "message" && entry.message) {
-      if (entry.message.role === "user") return undefined;
-      break;
-    }
-    if (entry.type === "custom_message" || entry.type === "branch_summary") {
-      break;
-    }
-  }
-  for (let i = cutIdx - 1; i >= 0; i--) {
+  for (let i = branchEntries.length - 1; i >= 0; i--) {
     const entry = branchEntries[i]!;
     if (entry.type === "message" && entry.message?.role === "user") {
       const text = extractSearchableText(entry.message).trim();
-      if (text) return text;
+      if (!text) continue;
+      return i < cutIdx ? text : undefined;
     }
   }
   return undefined;
