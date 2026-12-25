@@ -92,7 +92,7 @@ export class LcmSettingsPanel {
 
     // Top border with title & live stats badge
     const titleText = ` ${bold("pi-lcm-v2")} ${dim("settings")} `;
-    const statsText = stats ? ` ${dim(`${stats.messages}m ${stats.summaries}s D${stats.maxDepth}`)} ` : "";
+    const statsText = stats ? ` ${dim(`${stats.messages}msg/${stats.summaries}sum D${stats.maxDepth}`)} ` : "";
     const topFill = Math.max(1, boxW - 4 - visLen(titleText) - visLen(statsText));
     const topBorder =
       border("╭─") + titleText + border("─".repeat(topFill)) + statsText + border("─╮");

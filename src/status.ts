@@ -18,7 +18,7 @@ export function updateStatus(
 
   try {
     const stats = store.getStats(conversationId);
-    ctx.ui.setStatus("lcm", `${stats.messages}m ${stats.summaries}s`);
+    ctx.ui.setStatus("lcm", `LCM: ${stats.messages}msg/${stats.summaries}sum`);
   } catch {
     ctx.ui.setStatus("lcm", "");
   }

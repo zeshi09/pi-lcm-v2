@@ -2,6 +2,12 @@
 
 All notable changes to `pi-lcm-v2` are documented in this file.
 
+## [0.2.2] — 2026-12-26
+
+### Improved
+- Footer status label changed from `18m 0s` (easily mistaken for elapsed time) to `LCM: 18msg/0sum`, and settings header badge updated to match (`18msg/0sum D0`).
+- Added full `/lcm-settings` reference table and npm installation instructions to `README.md`.
+
 ## [0.2.1] — 2026-12-26
 
 ### Improved
