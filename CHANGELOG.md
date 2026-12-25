@@ -2,6 +2,11 @@
 
 All notable changes to `pi-lcm-v2` are documented in this file.
 
+## [0.2.4] — 2026-12-26
+
+### Fixed
+- `### Current Task` is now emitted only when the latest active user prompt on the branch was actually cut off (`lastUserIdx < cutIdx`), preventing an older completed prompt from resurfacing when `firstKeptEntryId` lands mid-previous-turn while the active prompt is already kept verbatim in the tail.
+
 ## [0.2.3] — 2026-12-26
 
 ### Changed
