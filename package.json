@@ -1,0 +1,65 @@
+{
+  "name": "pi-lcm-v2",
+  "version": "0.2.0",
+  "description": "Lossless Context Management v2 for Pi — zero-dependency node:sqlite DAG summarization with built-in auto-compaction",
+  "type": "module",
+  "license": "MIT",
+  "author": "zeshi09 (based on pi-lcm by codexstar69)",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zeshi09/pi-lcm-v2.git"
+  },
+  "homepage": "https://github.com/zeshi09/pi-lcm-v2#readme",
+  "bugs": {
+    "url": "https://github.com/zeshi09/pi-lcm-v2/issues"
+  },
+  "keywords": [
+    "pi-package",
+    "pi",
+    "pi-extension",
+    "context-management",
+    "llm",
+    "summarization",
+    "conversation-memory",
+    "dag",
+    "sqlite",
+    "fts5",
+    "compaction",
+    "lossless"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "files": [
+    "index.ts",
+    "src/**/*.ts",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md",
+    "SECURITY.md"
+  ],
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run --dir test",
+    "test:watch": "vitest --dir test",
+    "prepublishOnly": "npm run typecheck && npm test"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-agent-core": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typebox": "^1.3.0",
+    "typescript": "^5.8.0",
+    "vitest": "^3.0.0"
+  }
+}
