@@ -2,6 +2,20 @@
 
 All notable changes to `pi-lcm-v2` are documented in this file.
 
+## [0.2.5] — 2026-12-26
+
+### Fixed
+- **Pi `role: "system"` checkpoint isolation**: transcript system-prompt/tool-loadout checkpoints (`role: "system"`) are no longer persisted as empty messages in SQLite, and `isCutIndexSafe` now scans past `system` checkpoints so `firstKeptEntryId` can never leave an orphaned `toolResult` after Pi strips `system` entries in `buildContextEntries()`.
+- **`### Current Task` `/goal` & `/sisyphus` unwrapping + Unicode token budget**: unwraps `[GOAL CONFIRMATION ...]` prompts to extract only the clean `<goal_topic>` (preventing drafting-only `"Do NOT start substantive work yet"` prohibitions from leaking into mid-execution compactions), and enforces the 600-token `taskBudget` accurately on Cyrillic/CJK text.
+- **`/tree` lifecycle & branch filtering**: added `session_tree` listener to reset stale `AutoCompactController` hysteresis/watermarks, immediately sync `BranchSummaryEntry` rows, and update footer status; `lcm_describe` (`overview`, `recent`, `earliest`) and `/lcm tree` now filter out summaries from abandoned `/tree` branches.
+- **`/lcm-settings` Scope UX & override indicator**: toggling `Scope` (`Global ↔ Project`) no longer writes `.pi/settings.json` prematurely before a setting is modified, highlights an active `[.pi override]` when viewing `Global` in a project with `.pi/settings.json`, and uses `visibleWidth` from `@earendil-works/pi-tui` for wide-Unicode border alignment.
+- **Pi 1.10+ `context_edit` synchronization & per-instance DB ownership**: `syncBranchEntries` now applies `context_edit` replacements and `null` omissions across both full and incremental syncs (updating `messages` and `messages_fts` without `dedup_hash` collisions), and `DbConnectionManager` isolates SQLite connections per extension instance.
+
+### Improved
+- **Incremental leaf persistence & tail chunk balancing**: `leafPass` commits completed contiguous `D0` chunks to SQLite immediately as each chunk finishes (preserving completed chunks on abort without noisy failure warnings and seamlessly resuming remaining tails), merges or rebalances 1–2 message trailing chunks to avoid wasteful single-message `D0` calls, and tightens `D0`/`D1` summary word caps (`650`/`750` words max).
+- **Search & metadata**: `searchSummaries` (`lcm_grep` with `scope: "all" | "summaries"`) now supports non-contiguous multi-word ASCII and Unicode/Cyrillic queries, and mutations advance `conversations.updated_at`.
+- **Documentation**: documented `thinkingLevelMap` and `compat.thinkingFormat` in `README.md` for disabling reasoning overhead during summarization on local `openai-completions` servers (`llama.cpp`, `vLLM`, `Strata`).
+
 ## [0.2.4] — 2026-12-26
 
 ### Fixed
