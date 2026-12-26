@@ -48,6 +48,17 @@ export function getProjectSettingsPath(cwd: string): string {
   return path.join(cwd, dirName, "settings.json");
 }
 
+export function hasProjectLcmSettings(cwd: string, projectTrusted: boolean = true): boolean {
+  if (!projectTrusted) return false;
+  const projectRaw = readJsonFile(getProjectSettingsPath(cwd))[SETTINGS_KEY];
+  return Boolean(
+    projectRaw &&
+      typeof projectRaw === "object" &&
+      !Array.isArray(projectRaw) &&
+      Object.keys(projectRaw as Record<string, unknown>).length > 0,
+  );
+}
+
 export function loadSettings(cwd: string, projectTrusted: boolean = true): LoadedConfig {
   const globalPath = getGlobalSettingsPath();
   const projectPath = getProjectSettingsPath(cwd);

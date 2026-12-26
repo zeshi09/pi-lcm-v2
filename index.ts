@@ -12,6 +12,7 @@ import type {
   ExtensionAPI,
   ExtensionContext,
   SessionBeforeCompactEvent,
+  SessionTreeEvent,
   TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
 import { handleLcmCommand } from "./src/commands.js";
@@ -31,12 +32,17 @@ import {
   type LcmConfig,
 } from "./src/config.js";
 import { LCM_SYSTEM_PREAMBLE } from "./src/context.js";
-import { checkpointDb, closeDb, openDb } from "./src/db/connection.js";
+import { DbConnectionManager } from "./src/db/connection.js";
 import { runMigrations } from "./src/db/schema.js";
 import { LcmStore } from "./src/db/store.js";
 import { persistMessage } from "./src/persistor.js";
 import { LcmSettingsPanel } from "./src/settings-panel.js";
-import { loadSettings, saveSettings, type SettingsScope } from "./src/settings.js";
+import {
+  hasProjectLcmSettings,
+  loadSettings,
+  saveSettings,
+  type SettingsScope,
+} from "./src/settings.js";
 import { updateStatus } from "./src/status.js";
 import { createLcmDescribeTool } from "./src/tools/lcm-describe.js";
 import { createLcmExpandTool } from "./src/tools/lcm-expand.js";
@@ -47,7 +53,8 @@ export default function (pi: ExtensionAPI) {
   let config: LcmConfig = resolveConfig();
   if (!config.enabled) return;
 
-  // ── Shared session state ────────────────────────────────────────
+  // ── Per-instance session state ──────────────────────────────────
+  const dbManager = new DbConnectionManager();
   let store: LcmStore | null = null;
   let engine: CompactionEngine | null = null;
   let conversationId: string | null = null;
@@ -132,7 +139,7 @@ export default function (pi: ExtensionAPI) {
       return;
     }
 
-    const db = openDb(config.dbDir, cwd);
+    const db = dbManager.open(config.dbDir, cwd);
     runMigrations(db);
 
     store = new LcmStore(db);
@@ -159,7 +166,7 @@ export default function (pi: ExtensionAPI) {
   }
 
   function resetState(): void {
-    closeDb();
+    dbManager.close();
     store = null;
     engine = null;
     conversationId = null;
@@ -171,6 +178,7 @@ export default function (pi: ExtensionAPI) {
   async function openSettingsPanel(ctx: ExtensionContext): Promise<void> {
     const projectTrusted = ctx.isProjectTrusted?.() ?? true;
     const loaded = loadSettings(ctx.cwd, projectTrusted);
+    const projectOverrideExists = hasProjectLcmSettings(ctx.cwd, projectTrusted);
     settingsScope = loaded.source === "project" && projectTrusted ? "project" : "global";
 
     const panel = new LcmSettingsPanel({
@@ -178,6 +186,7 @@ export default function (pi: ExtensionAPI) {
       scope: settingsScope,
       cwd: ctx.cwd,
       projectTrusted,
+      hasProjectSettings: projectOverrideExists,
       stats: store && conversationId ? store.getStats(conversationId) : null,
       save: (cfg: LcmConfig, scope: SettingsScope, cwd: string) => {
         try {
@@ -203,7 +212,14 @@ export default function (pi: ExtensionAPI) {
           // Read directly from saved settings.json so changes apply immediately (pi.getSettings() is cached in memory)
           reloadConfig(ctx, { preferFiles: true });
           settingsScope = scope;
-          ctx.ui.notify("LCM v2: Settings saved", "info");
+          if (scope === "global" && hasProjectLcmSettings(cwd, projectTrusted)) {
+            ctx.ui.notify(
+              "LCM v2: Saved to Global (note: .pi/settings.json overrides Global in this project)",
+              "info",
+            );
+          } else {
+            ctx.ui.notify("LCM v2: Settings saved", "info");
+          }
         } catch (err: any) {
           ctx.ui.notify(`LCM v2: ${err?.message ?? err}`, "warning");
         }
@@ -294,6 +310,20 @@ export default function (pi: ExtensionAPI) {
     resetState();
   });
 
+  pi.on("session_tree", async (_event: SessionTreeEvent, ctx: ExtensionContext) => {
+    if (!store || !conversationId || !config.enabled) return;
+    // Reset stale hysteresis/leaf watermarks from the abandoned branch and sync the newly selected branch
+    autoCompact.reset();
+    lastSyncedBranchLen = 0;
+    lastSyncedAnchorId = null;
+    try {
+      syncBranchIncremental(ctx);
+    } catch {
+      // Non-fatal
+    }
+    updateStatus(store, conversationId, ctx);
+  });
+
   // ── Message persistence ─────────────────────────────────────────
 
   pi.on("message_end", async (event: any, ctx: ExtensionContext) => {
@@ -354,7 +384,7 @@ export default function (pi: ExtensionAPI) {
       engine,
       deps: buildCompactionDeps(ctx),
       onAfterCompact: () => {
-        checkpointDb();
+        dbManager.checkpoint();
       },
     });
 
@@ -454,7 +484,7 @@ export default function (pi: ExtensionAPI) {
         finalFirstKeptId = clamped;
       }
 
-      checkpointDb();
+      dbManager.checkpoint();
       autoCompact.notifyCompactionCompleted(
         ctx.sessionManager.getLeafId?.() ?? null,
         store.getMaxMessageSeq(conversationId),

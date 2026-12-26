@@ -110,14 +110,21 @@ export class CompactionEngine {
     };
   }
 
-  private resolveEffectiveChunkTokens(contextWindow?: number): number {
+  private computeMaxSafeChunkTokens(contextWindow?: number): number | undefined {
     if (!contextWindow || contextWindow <= 0) {
-      return this.config.leafChunkTokens;
+      return undefined;
     }
-    const maxSafeChunk = Math.max(
+    return Math.max(
       2000,
       Math.floor((contextWindow - this.config.summarizerMaxTokens - 4096) * 0.8),
     );
+  }
+
+  private resolveEffectiveChunkTokens(contextWindow?: number): number {
+    const maxSafeChunk = this.computeMaxSafeChunkTokens(contextWindow);
+    if (maxSafeChunk === undefined) {
+      return this.config.leafChunkTokens;
+    }
     return Math.min(this.config.leafChunkTokens, maxSafeChunk);
   }
 
@@ -151,6 +158,7 @@ export class CompactionEngine {
         : this.store.getUncompactedMessages(conversationId, options?.maxSeqExclusive);
 
     const serializationOpts = this.getSerializationOpts();
+    const maxSafeChunkTokens = this.computeMaxSafeChunkTokens(options?.contextWindow);
     const effectiveChunkTokens = this.resolveEffectiveChunkTokens(options?.contextWindow);
 
     const uncompactedPromptTokens = uncompacted.reduce(
@@ -186,9 +194,14 @@ export class CompactionEngine {
       };
     }
 
-    // Trigger if enough messages OR enough prompt tokens (e.g. a few huge read/bash outputs)
+    // Trigger if enough messages, enough prompt tokens (e.g. a few huge read/bash outputs),
+    // OR earlier target messages before the cut point were already incrementally compacted
+    // (e.g. resuming after an aborted multi-chunk pass where only a small uncompacted tail remains).
     const minTokenTrigger = Math.min(effectiveChunkTokens, 12000);
+    const hasPrecompactedTargets =
+      options?.targetEntryIds !== undefined && options.targetEntryIds.length > uncompacted.length;
     const hasEnoughToCompact =
+      hasPrecompactedTargets ||
       uncompacted.length >= this.config.minMessagesForCompaction ||
       (uncompacted.length >= 2 && uncompactedPromptTokens >= minTokenTrigger);
 
@@ -208,6 +221,7 @@ export class CompactionEngine {
       uncompacted,
       deps,
       effectiveChunkTokens,
+      maxSafeChunkTokens,
       serializationOpts,
       signal,
       options?.customInstructions,
@@ -270,6 +284,7 @@ export class CompactionEngine {
     messages: StoredMessage[],
     deps: CompactionDeps,
     chunkTokenBudget: number,
+    maxSafeChunkTokens: number | undefined,
     serializationOpts: PromptSerializationOptions,
     signal?: AbortSignal,
     customInstructions?: string,
@@ -280,42 +295,27 @@ export class CompactionEngine {
     firstUncompactedEntryId?: string | null;
     firstUncompactedSeq?: number;
   }> {
-    const chunks = this.chunkMessages(messages, chunkTokenBudget, serializationOpts);
+    const chunks = this.chunkMessages(
+      messages,
+      chunkTokenBudget,
+      serializationOpts,
+      maxSafeChunkTokens,
+    );
 
     deps.notify(
       `LCM: Processing ${chunks.length} chunk${chunks.length === 1 ? "" : "s"} (concurrency ${this.config.leafPassConcurrency})...`,
       "info",
     );
 
-    // Fail-fast flag: once a chunk fails, stop firing additional wasted LLM calls for later chunks
-    // (since contiguous prefix persistence stops at the first failed chunk anyway).
+    type SlotState =
+      | { status: "pending" }
+      | { status: "ok"; summaryText: string; usage?: Usage }
+      | { status: "failed"; aborted: boolean };
+
+    const slotStates: SlotState[] = chunks.map(() => ({ status: "pending" }));
     let failedFast = false;
-
-    const results = await mapConcurrent(
-      chunks,
-      this.config.leafPassConcurrency,
-      async (chunk) => {
-        if (signal?.aborted) throw new Error("Aborted");
-        if (failedFast) {
-          return { chunk, summaryText: "", usage: undefined, failed: true };
-        }
-
-        const serialized = serializeMessagesForPrompt(chunk, serializationOpts);
-        const prompt = buildLeafPrompt(serialized, customInstructions);
-
-        try {
-          const out = await this.invokeSummarize(deps, prompt, signal);
-          if (!out.text || out.text.trim().length === 0) {
-            failedFast = true;
-            return { chunk, summaryText: "", usage: out.usage, failed: true };
-          }
-          return { chunk, summaryText: out.text.trim(), usage: out.usage, failed: false };
-        } catch {
-          failedFast = true;
-          return { chunk, summaryText: "", usage: undefined, failed: true };
-        }
-      },
-    );
+    let commitStopped = false;
+    let nextCommitIdx = 0;
 
     let chunksCreated = 0;
     let chunksFailed = 0;
@@ -323,29 +323,81 @@ export class CompactionEngine {
     let firstUncompactedEntryId: string | null | undefined;
     let firstUncompactedSeq: number | undefined;
 
-    for (let i = 0; i < results.length; i++) {
-      const result = results[i]!;
-      const chunk = chunks[i]!;
+    // Commit completed chunks immediately in contiguous chronological order (0, 1, 2, ...)
+    // so multi-minute local compactions persist progress incrementally without seq holes.
+    const flushContiguousPrefix = () => {
+      while (!commitStopped && nextCommitIdx < chunks.length) {
+        const slot = slotStates[nextCommitIdx]!;
+        if (slot.status === "pending") break;
+        const chunk = chunks[nextCommitIdx]!;
 
-      if (result.status === "rejected" || result.value.failed) {
-        chunksFailed++;
-        if (firstUncompactedSeq === undefined) {
-          firstUncompactedSeq = chunk[0]!.seq;
-          firstUncompactedEntryId = chunk[0]!.entry_id;
+        if (slot.status === "failed") {
+          commitStopped = true;
+          if (!slot.aborted && !signal?.aborted) {
+            chunksFailed++;
+            if (firstUncompactedSeq === undefined) {
+              firstUncompactedSeq = chunk[0]!.seq;
+              firstUncompactedEntryId = chunk[0]!.entry_id;
+            }
+            deps.notify(
+              `LCM: Summarization failed for messages ${chunk[0]!.seq}-${chunk[chunk.length - 1]!.seq}, preserving raw tail for retry`,
+              "warning",
+            );
+          }
+          break;
         }
-        deps.notify(
-          `LCM: Summarization failed for messages ${chunk[0]!.seq}-${chunk[chunk.length - 1]!.seq}, preserving raw tail for retry`,
-          "warning",
-        );
-        // Stop persisting subsequent chunks to keep compacted prefix contiguous (no seq holes)
-        break;
-      }
 
-      const { summaryText, usage } = result.value;
-      totalUsage = combineUsage(totalUsage, usage);
-      this.store.recordLeafSummaryAndMarkCompacted(conversationId, summaryText, chunk);
-      chunksCreated++;
-    }
+        totalUsage = combineUsage(totalUsage, slot.usage);
+        this.store.recordLeafSummaryAndMarkCompacted(conversationId, slot.summaryText, chunk);
+        chunksCreated++;
+        nextCommitIdx++;
+      }
+    };
+
+    await mapConcurrent(
+      chunks,
+      this.config.leafPassConcurrency,
+      async (chunk, index) => {
+        if (signal?.aborted) {
+          failedFast = true;
+          slotStates[index] = { status: "failed", aborted: true };
+          flushContiguousPrefix();
+          return;
+        }
+        if (failedFast) {
+          slotStates[index] = { status: "failed", aborted: false };
+          flushContiguousPrefix();
+          return;
+        }
+
+        const serialized = serializeMessagesForPrompt(chunk, serializationOpts);
+        const prompt = buildLeafPrompt(serialized, customInstructions);
+
+        try {
+          const out = await this.invokeSummarize(deps, prompt, signal);
+          if (signal?.aborted) {
+            failedFast = true;
+            slotStates[index] = { status: "failed", aborted: true };
+            flushContiguousPrefix();
+            return;
+          }
+          if (!out.text || out.text.trim().length === 0) {
+            failedFast = true;
+            slotStates[index] = { status: "failed", aborted: false };
+            flushContiguousPrefix();
+            return;
+          }
+          slotStates[index] = { status: "ok", summaryText: out.text.trim(), usage: out.usage };
+          flushContiguousPrefix();
+        } catch {
+          failedFast = true;
+          slotStates[index] = { status: "failed", aborted: Boolean(signal?.aborted) };
+          flushContiguousPrefix();
+        }
+      },
+    );
+
+    flushContiguousPrefix();
 
     return {
       chunksCreated,
@@ -450,8 +502,10 @@ export class CompactionEngine {
     messages: StoredMessage[],
     tokenBudget: number,
     serializationOpts: PromptSerializationOptions,
+    maxSafeChunkTokens?: number,
   ): StoredMessage[][] {
     const chunks: StoredMessage[][] = [];
+    const chunkTokens: number[] = [];
     let current: StoredMessage[] = [];
     let tokens = 0;
 
@@ -459,6 +513,7 @@ export class CompactionEngine {
       const msgTokens = estimatePromptTokensForMessage(msg, serializationOpts);
       if (tokens + msgTokens > tokenBudget && current.length > 0) {
         chunks.push(current);
+        chunkTokens.push(tokens);
         current = [];
         tokens = 0;
       }
@@ -466,7 +521,67 @@ export class CompactionEngine {
       tokens += msgTokens;
     }
 
-    if (current.length > 0) chunks.push(current);
+    if (current.length > 0) {
+      chunks.push(current);
+      chunkTokens.push(tokens);
+    }
+
+    // Avoid firing an entire LLM call on a tiny 1-2 message residual tail (e.g. a single trailing toolResult):
+    // 1. Merge into the previous chunk if combined size fits within 18% slack (and active window ceiling).
+    // 2. Otherwise rebalance the final two chunks evenly so both contain >= 2 messages and <= tokenBudget.
+    if (chunks.length >= 2) {
+      const tailIdx = chunks.length - 1;
+      const prevIdx = chunks.length - 2;
+      const tail = chunks[tailIdx]!;
+      const prev = chunks[prevIdx]!;
+      const tailToks = chunkTokens[tailIdx]!;
+      const prevToks = chunkTokens[prevIdx]!;
+
+      if (tail.length <= 2 && tailToks <= Math.floor(tokenBudget * 0.45)) {
+        const mergeCeiling = Math.min(
+          maxSafeChunkTokens ?? Infinity,
+          Math.floor(tokenBudget * 1.18),
+        );
+        if (prevToks + tailToks <= mergeCeiling) {
+          prev.push(...tail);
+          chunks.pop();
+        } else {
+          const combined = [...prev, ...tail];
+          if (combined.length >= 4) {
+            const msgToks = combined.map((m) =>
+              estimatePromptTokensForMessage(m, serializationOpts),
+            );
+            const totalCombined = msgToks.reduce((a, b) => a + b, 0);
+            const splitCeiling = Math.min(
+              maxSafeChunkTokens ?? Infinity,
+              Math.floor(tokenBudget * 1.05),
+            );
+            let bestSplit = -1;
+            let bestDiff = Infinity;
+            let leftSum = 0;
+
+            for (let split = 1; split < combined.length; split++) {
+              leftSum += msgToks[split - 1]!;
+              const rightSum = totalCombined - leftSum;
+              if (split < 2 || combined.length - split < 2) continue;
+              if (leftSum <= splitCeiling && rightSum <= splitCeiling) {
+                const diff = Math.abs(leftSum - rightSum);
+                if (diff < bestDiff) {
+                  bestDiff = diff;
+                  bestSplit = split;
+                }
+              }
+            }
+
+            if (bestSplit > 0) {
+              chunks[prevIdx] = combined.slice(0, bestSplit);
+              chunks[tailIdx] = combined.slice(bestSplit);
+            }
+          }
+        }
+      }
+    }
+
     return chunks;
   }
 }

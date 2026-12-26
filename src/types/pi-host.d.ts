@@ -154,6 +154,7 @@ declare module "@earendil-works/pi-tui" {
   };
   export function matchesKey(data: string, key: string): boolean;
   export function truncateToWidth(text: string, width: number): string;
+  export function visibleWidth(text: string): number;
 }
 
 declare module "@earendil-works/pi-coding-agent" {
@@ -178,6 +179,8 @@ declare module "@earendil-works/pi-coding-agent" {
     message?: AgentMessage;
     summary?: string;
     firstKeptEntryId?: string;
+    targetId?: string;
+    replacement?: { content: unknown } | null;
     details?: any;
     [key: string]: unknown;
   }
@@ -349,6 +352,14 @@ declare module "@earendil-works/pi-coding-agent" {
     reason?: "manual" | "threshold" | "overflow";
     willRetry?: boolean;
     signal: AbortSignal;
+  }
+
+  export interface SessionTreeEvent {
+    type: "session_tree";
+    newLeafId: string | null;
+    oldLeafId: string | null;
+    summaryEntry?: SessionEntry;
+    fromExtension?: boolean;
   }
 
   export interface ExtensionAPI {

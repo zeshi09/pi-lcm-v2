@@ -54,7 +54,7 @@ pi -e /path/to/pi-lcm-v2/index.ts
 
 | TUI Label | `settings.json` key | Default | Description |
 | :--- | :--- | :--- | :--- |
-| **Scope** | *(panel only)* | `Global` | Save target: global (`~/.pi/agent/settings.json`) or project (`.pi/settings.json` for trusted projects). |
+| **Scope** | *(panel only)* | `Global` | Save target: global (`~/.pi/agent/settings.json`) or project (`.pi/settings.json` for trusted projects). Displays `[.pi override]` on `Global` when a project `.pi/settings.json` is active. |
 | **Enabled** | `enabled` | `true` | Enable or completely disable LCM. |
 | **Auto Compact** | `autoCompactEnabled` | `true` | Built-in boundary auto-compaction on `turn_end` / `agent_before_settle`. |
 | **Auto Tokens** | `autoCompactTokens` | `140000` | Fixed token threshold for auto-compaction (`0` = off). Keeps context compact on both 256K and 1M models. |
@@ -72,6 +72,36 @@ pi -e /path/to/pi-lcm-v2/index.ts
 | *(JSON only)* | `userAssistantMaxChars` | `65536` | Safety ceiling (in chars) for `user` / `assistant` messages in summarizer prompts. |
 
 Environment overrides: `LCM_ENABLED`, `LCM_DB_DIR`, `LCM_AUTO_COMPACT`, `LCM_AUTO_COMPACT_TOKENS`, `LCM_AUTO_COMPACT_PERCENT`, `LCM_RESERVE_TOKENS`, `LCM_LEAF_CHUNK_TOKENS`, `LCM_LEAF_CONCURRENCY`, `LCM_SUMMARIZER_MAX_TOKENS`, `LCM_TOOL_RESULT_MAX_CHARS`, `LCM_USER_ASSISTANT_MAX_CHARS`, `LCM_COMPACTION_MODELS`, `LCM_CONDENSATION_THRESHOLD`, `LCM_MAX_DEPTH`, `LCM_MAX_SUMMARY_TOKENS`, `LCM_MIN_MESSAGES`, `LCM_DEBUG`.
+
+### Local `openai-completions` Thinking Models (`llama.cpp`, `vLLM`, `Strata`)
+
+`pi-lcm-v2` calls `clampThinkingLevel(model, "off")` during summarization and intentionally avoids sending non-standard `reasoning_effort: "minimal"` values to arbitrary `openai-completions` endpoints (which can return `400 Bad Request` on strict servers).
+
+On custom `openai-completions` providers with `reasoning: true`, Pi only emits an explicit off-signal if your model entry in `~/.pi/agent/models.json` declares how that server disables thinking — otherwise the server's chat template may still spend ~50% of summarization output tokens on reasoning:
+
+```json
+{
+  "id": "your-local-thinking-model",
+  "reasoning": true,
+  "contextWindow": 262144,
+  "thinkingLevelMap": {
+    "off": "none"
+  }
+}
+```
+
+Or, for Qwen3 / Jinja `chat_template_kwargs` servers (`llama.cpp` / `vLLM` / `SGLang`):
+
+```json
+{
+  "id": "your-qwen3-model",
+  "reasoning": true,
+  "contextWindow": 262144,
+  "compat": {
+    "thinkingFormat": "qwen-chat-template"
+  }
+}
+```
 
 ## Commands & Agent Tools
 

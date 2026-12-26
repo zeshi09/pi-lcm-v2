@@ -47,10 +47,15 @@ export function createLcmDescribeTool(
 
       const stats = store.getStats(conversationId);
       const section = params.section as "overview" | "recent" | "earliest" | "by_id";
+      const branch = _ctx?.sessionManager?.getBranch?.();
+      const activeBranchEntryIds =
+        Array.isArray(branch) && branch.length > 0
+          ? new Set(branch.map((e) => e.id).filter(Boolean))
+          : undefined;
 
       switch (section) {
         case "overview": {
-          const frontier = store.getActiveFrontierSummaries(conversationId);
+          const frontier = store.getActiveFrontierSummaries(conversationId, activeBranchEntryIds);
           const lines: string[] = [
             "## LCM Overview",
             `- Messages: ${stats.messages}`,
@@ -78,7 +83,10 @@ export function createLcmDescribeTool(
         }
 
         case "recent": {
-          const d0Summaries = store.getSummariesByDepth(conversationId, 0);
+          const d0All = store.getSummariesByDepth(conversationId, 0);
+          const d0Summaries = activeBranchEntryIds
+            ? d0All.filter((s) => store.isSummaryOnActiveBranch(s, activeBranchEntryIds))
+            : d0All;
           const recent = d0Summaries.slice(-3).reverse();
           const lines: string[] = ["## Recent Activity (last 3 leaf summaries)\n"];
 
@@ -95,7 +103,10 @@ export function createLcmDescribeTool(
         }
 
         case "earliest": {
-          const d0Summaries = store.getSummariesByDepth(conversationId, 0);
+          const d0All = store.getSummariesByDepth(conversationId, 0);
+          const d0Summaries = activeBranchEntryIds
+            ? d0All.filter((s) => store.isSummaryOnActiveBranch(s, activeBranchEntryIds))
+            : d0All;
           const earliest = d0Summaries.slice(0, 3);
           const lines: string[] = ["## Earliest Activity (first 3 leaf summaries)\n"];
 

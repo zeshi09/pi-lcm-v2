@@ -11,16 +11,20 @@ import { saveSettings } from "../src/settings.js";
 import { CompactionEngine } from "../src/compaction/engine.js";
 import {
   AutoCompactController,
+  clampCutPointBeforeFailedEntry,
   ensureExternalCompactionImported,
   findCurrentTaskPrompt,
   validateFirstKeptEntryId,
 } from "../src/compaction/auto-compact.js";
 import { assembleSummary } from "../src/compaction/assembler.js";
 import { buildLeafPrompt } from "../src/compaction/prompts.js";
+import { handleLcmCommand } from "../src/commands.js";
+import { LcmSettingsPanel } from "../src/settings-panel.js";
 import { createLcmExpandTool } from "../src/tools/lcm-expand.js";
 import { createLcmDescribeTool } from "../src/tools/lcm-describe.js";
 import { createLcmGrepTool } from "../src/tools/lcm-grep.js";
-import { extractSnippet } from "../src/utils.js";
+import { estimateTokens, extractSnippet } from "../src/utils.js";
+import { visibleWidth } from "../src/host.js";
 import extensionFactory from "../index.js";
 
 function createTestStore() {
@@ -975,6 +979,584 @@ describe("Third-audit regressions (/tree frontier deduplication & batched/resili
       expect(crossRes.isError).toBeUndefined();
       expect(crossRes.content[0]!.text).toContain("aaaaab");
       expect(crossRes.content[0]!.text).toContain("skipped due to regex timeout");
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe("v0.2.5 review & live-session regressions", () => {
+  it("P1-1: excludes Pi role='system' transcript checkpoints from SQLite and blocks cut points on system entries preceding toolResult", () => {
+    const { db, store } = createTestStore();
+    try {
+      const convId = store.getOrCreateConversation("v025-p1-1", null, "/proj").id;
+      const branch: SessionEntry[] = [
+        {
+          id: "sys-0",
+          parentId: null,
+          type: "message",
+          message: { role: "system", content: "", sections: { preamble: "You are Pi" } } as any,
+        },
+        {
+          id: "u-1",
+          parentId: "sys-0",
+          type: "message",
+          message: { role: "user", content: "Build MiniSQL", timestamp: 100 },
+        },
+        {
+          id: "a-1",
+          parentId: "u-1",
+          type: "message",
+          message: {
+            role: "assistant",
+            content: [{ type: "toolCall", id: "tc1", name: "tool_search", arguments: { query: "lcm" } }],
+            timestamp: 101,
+          },
+        },
+        {
+          id: "meta-1",
+          parentId: "a-1",
+          type: "model_change",
+        },
+        {
+          id: "sys-mid",
+          parentId: "meta-1",
+          type: "message",
+          message: { role: "system", content: "", toolsAdded: ["lcm_grep"] } as any,
+        },
+        {
+          id: "tr-1",
+          parentId: "sys-mid",
+          type: "message",
+          message: {
+            role: "toolResult",
+            toolCallId: "tc1",
+            toolName: "tool_search",
+            content: [{ type: "text", text: "Loaded lcm_grep" }],
+            timestamp: 102,
+          },
+        },
+        {
+          id: "sys-before-asst",
+          parentId: "tr-1",
+          type: "message",
+          message: { role: "system", content: "" } as any,
+        },
+        {
+          id: "a-2",
+          parentId: "sys-before-asst",
+          type: "message",
+          message: { role: "assistant", content: [{ type: "text", text: "Done" }], timestamp: 103 },
+        },
+      ];
+
+      store.syncBranchEntries(convId, branch);
+      expect(store.appendMessage(convId, "sys-direct", { role: "system", content: "" })).toBeNull();
+
+      const stored = store.getMessages(convId);
+      expect(stored.some((m) => m.role === "system")).toBe(false);
+      expect(stored[0]!.entry_id).toBe("u-1");
+      expect(stored[0]!.seq).toBe(0);
+
+      // sys-mid (and meta-1 before sys-mid) precede toolResult tr-1 -> MUST be rejected!
+      expect(validateFirstKeptEntryId(branch, "sys-mid", -1)).toBe(false);
+      expect(validateFirstKeptEntryId(branch, "meta-1", -1)).toBe(false);
+      // Clamping before tr-1 must skip back past sys-mid & meta-1 to a-1 (not land on sys-mid!)
+      expect(clampCutPointBeforeFailedEntry(branch, "tr-1", -1)).toBe("a-1");
+
+      // sys-before-asst precedes assistant a-2 -> valid cut point
+      expect(validateFirstKeptEntryId(branch, "sys-before-asst", -1)).toBe(true);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("P1-2: strips /goal & /sisyphus drafting prohibition wrapper from Current Task and enforces taskBudget on Cyrillic", () => {
+    const goalWrapper = `[GOAL CONFIRMATION focus=goal]
+The user invoked guided goal drafting (/goal). Help turn their request into a confirmed goal contract. Do NOT start substantive work yet.
+
+Topic the user provided:
+<goal_topic>
+Развей MiniSQL до v2: агрегации, вторичные B-Tree индексы и crash-тесты WAL.
+</goal_topic>
+
+How to draft:
+- Keep this a short conversation. Do not start the work until the user confirms.
+- create_goal and the other goal tools are blocked during a draft. Use propose_goal_draft.`;
+
+    const branch: SessionEntry[] = [
+      { id: "u-goal", parentId: null, type: "message", message: { role: "user", content: goalWrapper, timestamp: 1 } },
+      { id: "a-work", parentId: "u-goal", type: "message", message: { role: "assistant", content: [{ type: "text", text: "Implementing..." }], timestamp: 2 } },
+    ];
+
+    const extracted = findCurrentTaskPrompt(branch, 1);
+    expect(extracted).toBe("Развей MiniSQL до v2: агрегации, вторичные B-Tree индексы и crash-тесты WAL.");
+    expect(extracted).not.toContain("Do NOT start substantive work yet");
+
+    // Empty topic placeholder in /sisyphus returns undefined rather than drafting instructions
+    const emptyGoalWrapper = `[GOAL CONFIRMATION focus=sisyphus]
+The user invoked Sisyphus intent discussion (/sisyphus). Help turn their request into a confirmed goal contract. Do NOT start substantive work yet.
+
+Topic the user provided:
+<goal_topic>
+(no topic provided — ask the user what they want to accomplish)
+</goal_topic>`;
+    const emptyBranch: SessionEntry[] = [
+      { id: "u-empty", parentId: null, type: "message", message: { role: "user", content: emptyGoalWrapper, timestamp: 1 } },
+      { id: "a-next", parentId: "u-empty", type: "message", message: { role: "assistant", content: [{ type: "text", text: "Working" }], timestamp: 2 } },
+    ];
+    expect(findCurrentTaskPrompt(emptyBranch, 1)).toBeUndefined();
+
+    // Long Cyrillic Current Task must strictly respect the 600-token ceiling
+    const { db, store } = createTestStore();
+    try {
+      const convId = store.getOrCreateConversation("v025-p1-2-ru", null, "/proj").id;
+      store.createSummary(convId, 0, "Краткая сводка предыдущего этапа.", [], { messageRange: { from: 0, to: 10 } });
+      const hugeCyrillicTask = "Реализуй надёжный движок хранения страниц с проверкой контрольных сумм WAL. ".repeat(60); // > 4500 Cyrillic chars (~2500 tokens)
+      const assembled = assembleSummary(store, convId, 8000, { currentTaskPrompt: hugeCyrillicTask });
+
+      const currentTaskSection = assembled.split("### Conversation Summary")[0]!.split("### Current Task")[1]!;
+      expect(currentTaskSection).toBeTruthy();
+      expect(estimateTokens(`### Current Task\n${currentTaskSection.trim()}\n`)).toBeLessThanOrEqual(615);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("P2-3: handles session_tree event (resets hysteresis & syncs branch_summary) and filters abandoned branches in lcm_describe & /lcm tree", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "pi-lcm-v2-tree-ev-"));
+    try {
+      process.env.LCM_DB_DIR = join(tmp, "db");
+      const handlers = new Map<string, Array<(e: any, ctx: any) => any>>();
+      const tools = new Map<string, any>();
+      const notifications: string[] = [];
+      const statuses: string[] = [];
+
+      const mockPi: any = {
+        on: (ev: string, fn: any) => {
+          handlers.set(ev, [...(handlers.get(ev) ?? []), fn]);
+          return () => {};
+        },
+        registerTool: (def: any) => tools.set(def.name, def),
+        registerCommand: () => {},
+        getSettings: () => ({
+          compaction: { enabled: true, reserveTokens: 16384, keepRecentTokens: 1000 },
+          lcm: { autoCompactEnabled: true, autoCompactTokens: 140000, minMessagesForCompaction: 2, leafChunkTokens: 4000 },
+        }),
+      };
+
+      extensionFactory(mockPi);
+      expect(handlers.has("session_tree")).toBe(true);
+
+      // Branch A triggers high-tail hysteresis
+      let activeBranch: SessionEntry[] = [
+        { id: "root-u", parentId: null, type: "message", message: { role: "user", content: "Root prompt " + "r".repeat(1500), timestamp: 1 } },
+        { id: "a-branch1", parentId: "root-u", type: "message", message: { role: "assistant", content: [{ type: "text", text: "Branch A " + "a".repeat(1500) }], timestamp: 2 } },
+        { id: "a-tail", parentId: "a-branch1", type: "message", message: { role: "assistant", content: [{ type: "text", text: "X".repeat(460000) }], timestamp: 3 } },
+      ];
+      let reportedTokens = 155000;
+
+      const ctx: any = {
+        cwd: tmp,
+        model: { provider: "local", id: "m", contextWindow: 1_000_000, maxTokens: 8192 },
+        isProjectTrusted: () => true,
+        ui: {
+          notify: (m: string) => notifications.push(m),
+          setStatus: (_k: string, s: string) => statuses.push(s),
+        },
+        sessionManager: {
+          getSessionId: () => "tree-nav-sess",
+          getBranch: () => activeBranch,
+          getLeafId: () => activeBranch[activeBranch.length - 1]?.id ?? null,
+        },
+        getContextUsage: () => ({ tokens: reportedTokens, contextWindow: 1_000_000, percent: 15 }),
+        getSystemPrompt: () => "Sys",
+        modelRegistry: {
+          find: () => undefined,
+          getAll: () => [],
+          streamSimple: (_m: any, c: any) => {
+            const promptText = c.messages[0].content[0].text as string;
+            const label = promptText.includes("Branch B") ? "CLEAN_BRANCH_B_SUMMARY" : "ABANDONED_BRANCH_A_SUMMARY";
+            return {
+              result: async () => ({
+                role: "assistant",
+                content: [{ type: "text", text: label }],
+                stopReason: "stop",
+                timestamp: Date.now(),
+              }),
+            };
+          },
+        },
+      };
+
+      for (const h of handlers.get("session_start") ?? []) await h({ type: "session_start", reason: "startup" }, ctx);
+      for (const h of handlers.get("turn_end") ?? []) {
+        await h({ type: "turn_end", turnIndex: 0, message: activeBranch[2]!.message, toolResults: [], entries: [], outcome: "completed" }, ctx);
+      }
+
+      // Navigate via /tree to Branch B (with a BranchSummaryEntry) at 145K tokens (< Branch A's hysteresis floor ~175K!)
+      const branchSummaryEntry: SessionEntry = {
+        id: "bs-1",
+        parentId: "root-u",
+        type: "branch_summary",
+        fromId: "a-tail",
+        summary: "TREE_NAVIGATION_BRANCH_SUMMARY_NOTE",
+        timestamp: "2026-12-26T12:00:00Z",
+      };
+      activeBranch = [
+        activeBranch[0]!,
+        branchSummaryEntry,
+        { id: "b-1", parentId: "bs-1", type: "message", message: { role: "user", content: "Branch B " + "b".repeat(1500), timestamp: 10 } },
+        { id: "b-tail", parentId: "b-1", type: "message", message: { role: "assistant", content: [{ type: "text", text: "Tail B " + "t".repeat(5000) }], timestamp: 11 } },
+      ];
+      reportedTokens = 145000;
+
+      for (const h of handlers.get("session_tree") ?? []) {
+        await h({ type: "session_tree", oldLeafId: "a-tail", newLeafId: "b-tail", summaryEntry: branchSummaryEntry }, ctx);
+      }
+
+      // 1. BranchSummaryEntry is immediately searchable via lcm_grep right after session_tree (before next turn_end)
+      const grepTool = tools.get("lcm_grep");
+      const bsHit = await grepTool.execute("g-bs", { query: "TREE_NAVIGATION_BRANCH_SUMMARY_NOTE" }, undefined, undefined, ctx);
+      expect(bsHit.content[0].text).toContain("TREE_NAVIGATION_BRANCH_SUMMARY_NOTE");
+
+      // 2. Auto-compaction on Branch B at 145K tokens succeeds (not blocked by Branch A's stale 175K hysteresis floor!)
+      let bCompact: any;
+      for (const h of handlers.get("turn_end") ?? []) {
+        bCompact = await h({ type: "turn_end", turnIndex: 1, message: activeBranch[3]!.message, toolResults: [], entries: [], outcome: "completed" }, ctx);
+      }
+      expect(bCompact).toBeDefined();
+
+      // 3. lcm_describe(overview & recent) excludes ABANDONED_BRANCH_A_SUMMARY
+      const describeTool = tools.get("lcm_describe");
+      const overview = await describeTool.execute("d-ov", { section: "overview" }, undefined, undefined, ctx);
+      expect(overview.content[0].text).toContain("CLEAN_BRANCH_B_SUMMARY");
+      expect(overview.content[0].text).not.toContain("ABANDONED_BRANCH_A_SUMMARY");
+
+      const recent = await describeTool.execute("d-rec", { section: "recent" }, undefined, undefined, ctx);
+      expect(recent.content[0].text).toContain("CLEAN_BRANCH_B_SUMMARY");
+      expect(recent.content[0].text).not.toContain("ABANDONED_BRANCH_A_SUMMARY");
+
+      for (const h of handlers.get("session_shutdown") ?? []) await h({}, ctx);
+    } finally {
+      delete process.env.LCM_DB_DIR;
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("P2-3b: /lcm tree command filters out summaries from abandoned /tree branches", () => {
+    const { db, store } = createTestStore();
+    try {
+      const convId = store.getOrCreateConversation("cmd-tree-filter", null, "/proj").id;
+      const mA = store.appendMessage(convId, "entry-a", { role: "user", content: "A", timestamp: 1 })!;
+      const mB = store.appendMessage(convId, "entry-b", { role: "user", content: "B", timestamp: 2 })!;
+      store.recordLeafSummaryAndMarkCompacted(convId, "ABANDONED_TREE_NODE", [mA]);
+      store.recordLeafSummaryAndMarkCompacted(convId, "ACTIVE_TREE_NODE", [mB]);
+
+      const notes: string[] = [];
+      const ctx: any = {
+        ui: { notify: (msg: string) => notes.push(msg) },
+        sessionManager: {
+          getBranch: () => [{ id: "entry-b", parentId: null, type: "message", message: { role: "user", content: "B" } }],
+        },
+      };
+
+      handleLcmCommand(
+        {
+          store,
+          conversationId: convId,
+          config: getDefaultConfig(),
+          hostCompaction: { enabled: true, reserveTokens: 16384, keepRecentTokens: 20000 },
+        },
+        "tree",
+        ctx,
+      );
+
+      expect(notes.join("\n")).toContain("ACTIVE_TREE_NODE");
+      expect(notes.join("\n")).not.toContain("ABANDONED_TREE_NODE");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("P2-4 & P3-2: LcmSettingsPanel does NOT save on Scope toggle, highlights active project override, and aligns wide Unicode rows via visibleWidth", () => {
+    let saveCalls = 0;
+    const panel = new LcmSettingsPanel({
+      config: getDefaultConfig(),
+      scope: "global",
+      cwd: "/proj",
+      projectTrusted: true,
+      hasProjectSettings: true,
+      stats: { messages: 42, summaries: 3, maxDepth: 1, dbSizeBytes: 1024 },
+      save: () => {
+        saveCalls++;
+      },
+    } as any);
+
+    // Initial render in Global scope with hasProjectSettings=true highlights active project override
+    const initialLines = panel.render(62);
+    expect(initialLines.join("\n")).toMatch(/override/i);
+
+    // Every line in the box must have identical visible terminal column width
+    const boxWidth = visibleWidth(initialLines[0]!);
+    for (const line of initialLines) {
+      expect(visibleWidth(line)).toBe(boxWidth);
+    }
+
+    // Pressing Enter on Scope row toggles Global -> Project WITHOUT calling save()
+    panel.handleInput("\r");
+    expect(saveCalls).toBe(0);
+
+    // Pressing Enter again toggles Project -> Global WITHOUT calling save()
+    panel.handleInput("\r");
+    expect(saveCalls).toBe(0);
+
+    // Moving down to Enabled row and pressing Enter DOES call save()
+    panel.handleInput("\x1b[B");
+    panel.handleInput("\r");
+    expect(saveCalls).toBe(1);
+  });
+
+  it("P2-5: balances 1-message trailing chunks instead of emitting a standalone 1-message D0 summary and tightens D0 word limit", async () => {
+    expect(buildLeafPrompt("hello")).toMatch(/650 words/i);
+
+    const { db, store } = createTestStore();
+    try {
+      const convId = store.getOrCreateConversation("v025-p2-5", null, "/proj").id;
+      const ids: string[] = [];
+
+      // Case 1 (merge within slack): 10 messages (~2100 tok total) + 1 trailing message (~350 tok) on a 2400-tok budget -> 1 chunk, NOT 2!
+      for (let i = 0; i < 10; i++) {
+        const id = `m-${i}`;
+        ids.push(id);
+        store.appendMessage(convId, id, { role: "user", content: "x".repeat(700), timestamp: i });
+      }
+      ids.push("m-tail");
+      store.appendMessage(convId, "m-tail", { role: "toolResult", toolName: "codemode", content: [{ type: "text", text: "y".repeat(1150) }], timestamp: 99 });
+
+      const engine1 = new CompactionEngine(store, {
+        ...getDefaultConfig(),
+        leafChunkTokens: 2400,
+        minMessagesForCompaction: 2,
+      });
+      const r1 = await engine1.compact(convId, { summarize: async () => "Merged summary", notify: () => {} }, undefined, { targetEntryIds: ids });
+      expect(r1).not.toBeNull();
+      expect(r1!.chunksCreated).toBe(1);
+
+      // Case 2 (rebalance when combined > 1.15 * budget): 6 messages (~2300 tok) + 1 trailing message (~900 tok) on 2400-tok budget -> 2 balanced multi-message chunks (no 1-msg chunk!)
+      const convId2 = store.getOrCreateConversation("v025-p2-5b", null, "/proj").id;
+      const ids2: string[] = [];
+      for (let i = 0; i < 6; i++) {
+        const id = `b-${i}`;
+        ids2.push(id);
+        store.appendMessage(convId2, id, { role: "user", content: "a".repeat(1300), timestamp: i });
+      }
+      ids2.push("b-tail");
+      store.appendMessage(convId2, "b-tail", { role: "toolResult", toolName: "read", content: [{ type: "text", text: "z".repeat(3000) }], timestamp: 50 });
+
+      const engine2 = new CompactionEngine(store, {
+        ...getDefaultConfig(),
+        leafChunkTokens: 2400,
+        minMessagesForCompaction: 2,
+      });
+      const r2 = await engine2.compact(convId2, { summarize: async () => "Balanced summary", notify: () => {} }, undefined, { targetEntryIds: ids2 });
+      expect(r2).not.toBeNull();
+      expect(r2!.chunksCreated).toBe(2);
+      const d0s = store.getSummariesByDepth(convId2, 0);
+      expect(d0s).toHaveLength(2);
+      for (const s of d0s) {
+        expect(store.getSummarySources(s.id).length).toBeGreaterThanOrEqual(2);
+      }
+    } finally {
+      db.close();
+    }
+  });
+
+  it("P2-6: commits completed leaf chunks incrementally before later chunks finish and suppresses failure warning on AbortSignal", async () => {
+    const { db, store } = createTestStore();
+    try {
+      const convId = store.getOrCreateConversation("v025-p2-6", null, "/proj").id;
+      const ids: string[] = [];
+      for (let i = 0; i < 8; i++) {
+        const id = `inc-${i}`;
+        ids.push(id);
+        store.appendMessage(convId, id, { role: "user", content: "m".repeat(700), timestamp: i });
+      }
+
+      const engine = new CompactionEngine(store, {
+        ...getDefaultConfig(),
+        leafChunkTokens: 900,
+        leafPassConcurrency: 1,
+        minMessagesForCompaction: 2,
+      });
+
+      const ac = new AbortController();
+      const warnings: string[] = [];
+      let summariesInDbDuringChunk2 = -1;
+      let call = 0;
+
+      const res = await engine.compact(
+        convId,
+        {
+          summarize: async () => {
+            call++;
+            if (call === 2) {
+              // Chunk 1 MUST already be persisted in SQLite before chunk 2 finishes!
+              summariesInDbDuringChunk2 = store.getSummariesByDepth(convId, 0).length;
+              ac.abort();
+              throw new Error("Summarization aborted");
+            }
+            return "Chunk 1 persisted immediately";
+          },
+          notify: (msg, type) => {
+            if (type === "warning") warnings.push(msg);
+          },
+        },
+        ac.signal,
+        { targetEntryIds: ids },
+      );
+
+      expect(res).toBeNull();
+      expect(engine.getLastOutcome(convId)).toBe("aborted");
+      expect(summariesInDbDuringChunk2).toBe(1);
+      expect(store.getSummariesByDepth(convId, 0)).toHaveLength(1);
+      expect(warnings).toEqual([]);
+
+      // Resuming compaction later finishes even if remaining uncompacted tail (< minMessagesForCompaction) is small
+      const engineResume = new CompactionEngine(store, {
+        ...getDefaultConfig(),
+        leafChunkTokens: 900,
+        leafPassConcurrency: 1,
+        minMessagesForCompaction: 10,
+      });
+      const resumed = await engineResume.compact(
+        convId,
+        { summarize: async () => "Remaining tail summary", notify: () => {} },
+        undefined,
+        { targetEntryIds: ids },
+      );
+      expect(resumed).not.toBeNull();
+      expect(resumed!.summary).toContain("Chunk 1 persisted immediately");
+      expect(resumed!.summary).toContain("Remaining tail summary");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("P2-7: applies Pi 1.10.0 context_edit entries (both full & incremental sync, replacement & null omission) and isolates concurrent extension instances", async () => {
+    const { db, store } = createTestStore();
+    try {
+      const convId = store.getOrCreateConversation("v025-p2-7", null, "/proj").id;
+
+      // Turn 1: persist secret in e1, same-millisecond secret in e1b, and disposable noise in e2
+      const turn1: SessionEntry[] = [
+        { id: "e1", parentId: null, type: "message", message: { role: "user", content: "API_KEY=SUPER_SECRET_111", timestamp: 1 } },
+        { id: "e1b", parentId: "e1", type: "message", message: { role: "user", content: "API_KEY=SECOND_SECRET_333", timestamp: 1 } },
+        { id: "e2", parentId: "e1b", type: "message", message: { role: "user", content: "DISPOSABLE_SECRET_222", timestamp: 2 } },
+      ];
+      store.syncBranchEntries(convId, turn1);
+      expect(store.searchMessages(convId, "SUPER_SECRET_111")).toHaveLength(1);
+      expect(store.searchMessages(convId, "SECOND_SECRET_333")).toHaveLength(1);
+      expect(store.searchMessages(convId, "DISPOSABLE_SECRET_222")).toHaveLength(1);
+
+      // Turn 2 incremental slice: two same-ms entries redacted to identical text (no dedup_hash collision!) + e2 omitted
+      const turn2Slice: SessionEntry[] = [
+        { id: "ce1", parentId: "e2", type: "context_edit", targetId: "e1", replacement: { content: "API_KEY=[REDACTED_BY_CONTEXT_EDIT]" } },
+        { id: "ce1b", parentId: "ce1", type: "context_edit", targetId: "e1b", replacement: { content: "API_KEY=[REDACTED_BY_CONTEXT_EDIT]" } },
+        { id: "ce2", parentId: "ce1b", type: "context_edit", targetId: "e2", replacement: null },
+      ];
+      store.syncBranchEntries(convId, turn2Slice);
+
+      expect(store.searchMessages(convId, "SUPER_SECRET_111")).toHaveLength(0);
+      expect(store.searchMessages(convId, "SECOND_SECRET_333")).toHaveLength(0);
+      expect(store.searchMessages(convId, "DISPOSABLE_SECRET_222")).toHaveLength(0);
+      expect(store.searchMessages(convId, "REDACTED_BY_CONTEXT_EDIT")).toHaveLength(2);
+
+      // Full branch resync ([...turn1, ...turn2Slice]) must NOT resurrect any secret
+      store.syncBranchEntries(convId, [...turn1, ...turn2Slice]);
+      expect(store.searchMessages(convId, "SUPER_SECRET_111")).toHaveLength(0);
+      expect(store.searchMessages(convId, "SECOND_SECRET_333")).toHaveLength(0);
+      expect(store.searchMessages(convId, "DISPOSABLE_SECRET_222")).toHaveLength(0);
+      expect(store.searchMessages(convId, "REDACTED_BY_CONTEXT_EDIT")).toHaveLength(2);
+    } finally {
+      db.close();
+    }
+
+    // Two concurrent extension instances in the same Node process with different cwds must NOT close each other's DB
+    const tmpA = mkdtempSync(join(tmpdir(), "pi-lcm-multi-a-"));
+    const tmpB = mkdtempSync(join(tmpdir(), "pi-lcm-multi-b-"));
+    const sharedDbDir = mkdtempSync(join(tmpdir(), "pi-lcm-multi-db-"));
+    try {
+      process.env.LCM_DB_DIR = sharedDbDir;
+      const makeInstance = (cwd: string, sessId: string) => {
+        const handlers = new Map<string, Array<(e: any, c: any) => any>>();
+        const tools = new Map<string, any>();
+        extensionFactory({
+          on: (ev: string, fn: any) => {
+            handlers.set(ev, [...(handlers.get(ev) ?? []), fn]);
+            return () => {};
+          },
+          registerTool: (def: any) => tools.set(def.name, def),
+          registerCommand: () => {},
+          getSettings: () => ({ lcm: { autoCompactEnabled: false } }),
+        } as any);
+        const branch: SessionEntry[] = [
+          { id: "m1", parentId: null, type: "message", message: { role: "user", content: `Unique token for ${sessId}`, timestamp: 1 } },
+        ];
+        const ctx: any = {
+          cwd,
+          isProjectTrusted: () => true,
+          ui: { notify: () => {}, setStatus: () => {} },
+          sessionManager: { getSessionId: () => sessId, getBranch: () => branch, getLeafId: () => "m1" },
+          modelRegistry: { find: () => undefined, getAll: () => [] },
+        };
+        return { handlers, tools, ctx };
+      };
+
+      const instA = makeInstance(tmpA, "ALPHA_SESSION");
+      const instB = makeInstance(tmpB, "BETA_SESSION");
+
+      for (const h of instA.handlers.get("session_start") ?? []) await h({ type: "session_start", reason: "startup" }, instA.ctx);
+      for (const h of instB.handlers.get("session_start") ?? []) await h({ type: "session_start", reason: "startup" }, instB.ctx);
+
+      // Instance A's DB must STILL be open and functional after Instance B opened its own cwd DB!
+      const resA = await instA.tools.get("lcm_grep").execute("ga", { query: "ALPHA_SESSION" }, undefined, undefined, instA.ctx);
+      const resB = await instB.tools.get("lcm_grep").execute("gb", { query: "BETA_SESSION" }, undefined, undefined, instB.ctx);
+      expect(resA.isError).toBeUndefined();
+      expect(resA.content[0].text).toContain("ALPHA_SESSION");
+      expect(resB.isError).toBeUndefined();
+      expect(resB.content[0].text).toContain("BETA_SESSION");
+
+      for (const h of instA.handlers.get("session_shutdown") ?? []) await h({}, instA.ctx);
+      for (const h of instB.handlers.get("session_shutdown") ?? []) await h({}, instB.ctx);
+    } finally {
+      delete process.env.LCM_DB_DIR;
+      rmSync(tmpA, { recursive: true, force: true });
+      rmSync(tmpB, { recursive: true, force: true });
+      rmSync(sharedDbDir, { recursive: true, force: true });
+    }
+  });
+
+  it("P3-1 & P3-3: searchSummaries matches non-contiguous multi-word Cyrillic/ASCII queries and mutations advance conversations.updated_at", async () => {
+    const { db, store } = createTestStore();
+    try {
+      const conv = store.getOrCreateConversation("v025-p3", null, "/proj");
+      const initialUpdatedAt = conv.updated_at;
+
+      await new Promise((r) => setTimeout(r, 10));
+      store.appendMessage(conv.id, "e1", { role: "user", content: "hi", timestamp: 1 });
+      const afterMsg = store.getConversation(conv.id)!;
+      expect(afterMsg.updated_at > initialUpdatedAt).toBe(true);
+
+      await new Promise((r) => setTimeout(r, 10));
+      store.createSummary(conv.id, 1, "# Ревью MiniSQL — четырёхпрофильное исследование и проверка WAL", []);
+      const afterSum = store.getConversation(conv.id)!;
+      expect(afterSum.updated_at > afterMsg.updated_at).toBe(true);
+
+      // Non-contiguous multi-word query with lowercase 'ревью' vs uppercase 'Ревью'
+      const hits = store.searchSummaries(conv.id, "ревью WAL четырёхпрофильное");
+      expect(hits).toHaveLength(1);
+      expect(hits[0]!.text).toContain("MiniSQL");
     } finally {
       db.close();
     }

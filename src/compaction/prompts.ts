@@ -35,7 +35,7 @@ export function buildLeafPrompt(serializedMessages: string, customInstructions?:
     : "";
   return `You are summarizing a chunk of conversation between a user and an AI coding assistant.
 
-Produce a dense, accurate technical summary (aim for 400-1000 words) that preserves:
+Produce a dense, accurate technical summary (aim for 250-550 words, hard maximum 650 words — do NOT transcribe routine steps line-by-line) that preserves:
 - Specific error messages, stack traces, and critical code snippets
 - Technical decisions and their rationale
 - Exact file paths, symbol/function names, and commands run
@@ -60,7 +60,7 @@ export function buildCondensedD1Prompt(leafSummaries: string, customInstructions
     : "";
   return `You are consolidating multiple detailed conversation summaries into a single coherent summary.
 
-Aim for 400-900 words. Merge overlapping themes and remove redundancy while preserving:
+Aim for 300-650 words (hard maximum 750 words). Merge overlapping themes and remove redundancy while preserving:
 - All technical decisions and their rationale
 - Exact file paths and key code changes
 - Unresolved issues and blockers

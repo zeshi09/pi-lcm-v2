@@ -82,22 +82,33 @@ function showTree(state: CommandState, ctx: ExtensionContext): void {
     return;
   }
 
-  const allSummaries = state.store.getAllSummaries(state.conversationId);
+  const branch = ctx.sessionManager?.getBranch?.();
+  const activeBranchEntryIds =
+    Array.isArray(branch) && branch.length > 0
+      ? new Set(branch.map((e) => e.id).filter(Boolean))
+      : undefined;
+
+  const store = state.store;
+  const rawSummaries = store.getAllSummaries(state.conversationId);
+  const allSummaries = activeBranchEntryIds
+    ? rawSummaries.filter((s) => store.isSummaryOnActiveBranch(s, activeBranchEntryIds))
+    : rawSummaries;
+
   if (allSummaries.length === 0) {
-    ctx.ui.notify("LCM: No summaries yet (conversation has not been compacted)", "info");
+    ctx.ui.notify("LCM: No summaries yet on the active branch", "info");
     return;
   }
 
   const lines: string[] = ["LCM Summary DAG:"];
-  const maxDepth = state.store.getMaxDepth(state.conversationId);
+  const maxDepth = allSummaries.reduce((max, s) => Math.max(max, s.depth), 0);
 
   for (let d = maxDepth; d >= 0; d--) {
     const atDepth = allSummaries.filter((s) => s.depth === d);
     const indent = "  ".repeat(maxDepth - d);
     for (const s of atDepth) {
       const preview = s.text.slice(0, 50).replace(/\n/g, " ");
-      const sources = state.store.getSummarySources(s.id);
-      const range = state.store.getSummaryMessageRange(s.id, s);
+      const sources = store.getSummarySources(s.id);
+      const range = store.getSummaryMessageRange(s.id, s);
       const rangeStr = range ? `seq ${range.from}-${range.to}` : "seq ?";
       lines.push(
         `${indent}D${d} ${s.id.slice(0, 8)} [${rangeStr}] (${sources.length} src, ${s.token_estimate}tok) "${preview}..."`,

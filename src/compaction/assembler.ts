@@ -49,6 +49,31 @@ function formatRangeLabel(range: MessageRange | null): string {
   return range.from === range.to ? `seq ${range.from}` : `seq ${range.from}-${range.to}`;
 }
 
+function truncateTaskToTokens(text: string, tokenBudget: number): string {
+  const cleaned = text.trim();
+  if (estimateTokens(cleaned) <= tokenBudget) return cleaned;
+
+  const ellipsis = "...";
+  const availTokens = Math.max(10, tokenBudget - estimateTokens(ellipsis));
+  const ratio = cleaned.length / Math.max(1, estimateTokens(cleaned));
+  let maxChars = Math.max(24, Math.floor(availTokens * ratio));
+  let trimmed = sliceStartSafe(cleaned, maxChars);
+
+  while (estimateTokens(trimmed) > availTokens && maxChars > 16) {
+    maxChars = Math.floor(maxChars * 0.85);
+    trimmed = sliceStartSafe(cleaned, maxChars);
+  }
+
+  const minBoundary = Math.floor(trimmed.length * 0.6);
+  const lastNewline = trimmed.lastIndexOf("\n");
+  const lastSpace = trimmed.lastIndexOf(" ");
+  const boundary = Math.max(lastNewline, lastSpace);
+  if (boundary >= minBoundary) {
+    trimmed = trimmed.slice(0, boundary).trimEnd();
+  }
+
+  return `${trimmed}${ellipsis}`;
+}
 function formatDrillDownLine(node: FrontierNode): string {
   const topic = extractShortTopic(node.summary.text, 80);
   return `- ${node.summary.id} [D${node.summary.depth} | ${formatRangeLabel(node.range)}]: ${topic}`;
@@ -174,10 +199,11 @@ export function assembleSummary(
   if (opts?.currentTaskPrompt && opts.currentTaskPrompt.trim().length > 0 && remainingNarrativeBudget > 80) {
     const taskBudget = Math.min(600, Math.floor(remainingNarrativeBudget * 0.2));
     const taskHeader = "### Current Task";
-    const taskBody =
-      estimateTokens(opts.currentTaskPrompt) <= taskBudget - 15
-        ? opts.currentTaskPrompt.trim()
-        : `${sliceStartSafe(opts.currentTaskPrompt.trim(), Math.max(120, (taskBudget - 25) * 3))}...`;
+    const headerCost = estimateTokens(`${taskHeader}\n\n`);
+    const taskBody = truncateTaskToTokens(
+      opts.currentTaskPrompt,
+      Math.max(20, taskBudget - headerCost),
+    );
     const taskBlock = `${taskHeader}\n${taskBody}\n`;
     const taskTokens = estimateTokens(taskBlock);
     if (taskTokens <= remainingNarrativeBudget) {

@@ -105,30 +105,59 @@ export interface ValidatedCut {
  * Check whether `branchEntries[idx]` is a safe `firstKeptEntryId`.
  * Real Pi `findCutPoint` may slide `cutIndex` backward across context-invisible metadata
  * entries (`model_change`, `thinking_level_change`, `custom`, `label`, `session_info`),
- * so metadata entries are valid as long as the FIRST context-visible entry at or after `idx`
- * is NOT an orphaned `toolResult`.
+ * and Pi's `buildContextEntries` strips `role === "system"` transcript checkpoints after
+ * `firstKeptEntryId`. Any metadata or system checkpoint entry is therefore valid ONLY if
+ * the FIRST context-visible entry at or after `idx` is NOT an orphaned `toolResult`.
  */
 function isCutIndexSafe(branchEntries: SessionEntry[], idx: number): boolean {
   const entry = branchEntries[idx];
   if (!entry || entry.type === "compaction") return false;
 
   if (entry.type === "message" && entry.message) {
-    return entry.message.role !== "toolResult";
-  }
-  if (entry.type === "custom_message" || entry.type === "branch_summary") {
+    if (entry.message.role === "toolResult") return false;
+    if (entry.message.role !== "system" && entry.message.role !== "compactionSummary") {
+      return true;
+    }
+  } else if (entry.type === "custom_message" || entry.type === "branch_summary") {
     return true;
   }
 
-  // Context-invisible metadata entry: verify first visible entry at/after idx is not toolResult
+  // Context-invisible metadata or system checkpoint entry:
+  // verify first genuinely visible entry at/after idx is not toolResult
   for (let i = idx + 1; i < branchEntries.length; i++) {
     const next = branchEntries[i]!;
     if (next.type === "compaction") return false;
     if (next.type === "custom_message" || next.type === "branch_summary") return true;
     if (next.type === "message" && next.message) {
+      if (next.message.role === "system" || next.message.role === "compactionSummary") {
+        continue;
+      }
       return next.message.role !== "toolResult";
     }
   }
   return false;
+}
+
+/**
+ * Unwrap guided goal-drafting wrappers (`[GOAL CONFIRMATION focus=goal|sisyphus]`) injected by `/goal`
+ * so mid-execution compactions receive only the clean `<goal_topic>` instead of drafting-only
+ * prohibitions ("Do NOT start substantive work yet... create_goal and the other goal tools are blocked").
+ */
+function normalizeCurrentTaskText(rawText: string): string | undefined {
+  const trimmed = rawText.trim();
+  if (!trimmed) return undefined;
+
+  if (trimmed.startsWith("[GOAL CONFIRMATION")) {
+    const match = trimmed.match(/<goal_topic>([\s\S]*?)<\/goal_topic>/i);
+    if (!match) return undefined;
+    const topic = match[1]!.trim();
+    if (!topic || topic.startsWith("(no topic provided")) {
+      return undefined;
+    }
+    return topic;
+  }
+
+  return trimmed;
 }
 
 /**
@@ -145,9 +174,10 @@ export function findCurrentTaskPrompt(
   for (let i = branchEntries.length - 1; i >= 0; i--) {
     const entry = branchEntries[i]!;
     if (entry.type === "message" && entry.message?.role === "user") {
-      const text = extractSearchableText(entry.message).trim();
-      if (!text) continue;
-      return i < cutIdx ? text : undefined;
+      const raw = extractSearchableText(entry.message).trim();
+      if (!raw) continue;
+      if (i >= cutIdx) return undefined;
+      return normalizeCurrentTaskText(raw);
     }
   }
   return undefined;

@@ -8,72 +8,114 @@ import { join } from "node:path";
 import { hashCwd } from "../utils.js";
 import { assertNodeSqliteRuntime, DatabaseSync, execPragma, toPlainRow } from "./sqlite.js";
 
-let db: DatabaseSync | null = null;
-let currentCwd: string | null = null;
-let currentDbDir: string | null = null;
-
 export function getDbPath(dbDir: string, cwd: string): string {
   return join(dbDir, `${hashCwd(cwd)}.db`);
 }
 
-export function openDb(dbDir: string, cwd: string): DatabaseSync {
-  assertNodeSqliteRuntime();
+/**
+ * Per-instance SQLite connection manager so multiple extension instances
+ * running concurrently in the same Node.js process never clobber or close
+ * each other's DatabaseSync handles.
+ */
+export class DbConnectionManager {
+  private db: DatabaseSync | null = null;
+  private currentCwd: string | null = null;
+  private currentDbDir: string | null = null;
 
-  if (db && (currentCwd !== cwd || currentDbDir !== dbDir)) {
-    closeDb();
-  }
-  if (db) return db;
-
-  mkdirSync(dbDir, { recursive: true, mode: 0o700 });
-  const dbPath = getDbPath(dbDir, cwd);
-
-  db = new DatabaseSync(dbPath);
-
-  try {
-    chmodSync(dbPath, 0o600);
-  } catch {
-    // May fail on some filesystems
+  get current(): DatabaseSync | null {
+    return this.db;
   }
 
-  // Set busy_timeout BEFORE journal_mode = WAL, and retry WAL activation on SQLITE_BUSY/LOCKED
-  // (concurrent first-time DB creation can transiently race before WAL headers are initialized).
-  execPragma(db, "busy_timeout = 5000");
-  enableWalWithRetry(db);
-  execPragma(db, "foreign_keys = ON");
-  execPragma(db, "synchronous = NORMAL");
+  open(dbDir: string, cwd: string): DatabaseSync {
+    assertNodeSqliteRuntime();
 
-  ensureMetadata(db, cwd);
-  currentCwd = cwd;
-  currentDbDir = dbDir;
+    if (this.db && (this.currentCwd !== cwd || this.currentDbDir !== dbDir)) {
+      this.close();
+    }
+    if (this.db) return this.db;
 
-  return db;
+    mkdirSync(dbDir, { recursive: true, mode: 0o700 });
+    const dbPath = getDbPath(dbDir, cwd);
+
+    const handle = new DatabaseSync(dbPath);
+
+    try {
+      chmodSync(dbPath, 0o600);
+    } catch {
+      // May fail on some filesystems
+    }
+
+    // Set busy_timeout BEFORE journal_mode = WAL, and retry WAL activation on SQLITE_BUSY/LOCKED
+    // (concurrent first-time DB creation can transiently race before WAL headers are initialized).
+    execPragma(handle, "busy_timeout = 5000");
+    enableWalWithRetry(handle);
+    execPragma(handle, "foreign_keys = ON");
+    execPragma(handle, "synchronous = NORMAL");
+
+    ensureMetadata(handle, cwd);
+    this.db = handle;
+    this.currentCwd = cwd;
+    this.currentDbDir = dbDir;
+
+    return handle;
+  }
+
+  close(): void {
+    if (!this.db) return;
+    closeDbHandle(this.db);
+    this.db = null;
+    this.currentCwd = null;
+    this.currentDbDir = null;
+  }
+
+  checkpoint(): void {
+    if (!this.db) return;
+    checkpointDbHandle(this.db);
+  }
 }
 
-export function closeDb(): void {
-  if (!db) return;
+function closeDbHandle(handle: DatabaseSync): void {
   try {
-    execPragma(db, "wal_checkpoint(PASSIVE)");
+    execPragma(handle, "wal_checkpoint(PASSIVE)");
   } catch {
     // Non-fatal
   }
   try {
-    db.close();
+    handle.close();
   } catch {
     // Ignore close errors
   }
-  db = null;
-  currentCwd = null;
-  currentDbDir = null;
 }
 
-/** TRUNCATE checkpoint after compaction (safe — called under mutex). */
-export function checkpointDb(): void {
-  if (!db) return;
+function checkpointDbHandle(handle: DatabaseSync): void {
   try {
-    execPragma(db, "wal_checkpoint(TRUNCATE)");
+    execPragma(handle, "wal_checkpoint(TRUNCATE)");
   } catch {
     // Non-fatal
   }
+}
+
+const defaultManager = new DbConnectionManager();
+
+export function openDb(dbDir: string, cwd: string): DatabaseSync {
+  return defaultManager.open(dbDir, cwd);
+}
+
+export function closeDb(target?: DatabaseSync | null): void {
+  if (target !== undefined) {
+    if (target) closeDbHandle(target);
+    return;
+  }
+  defaultManager.close();
+}
+
+/** TRUNCATE checkpoint after compaction (safe — called under mutex). */
+export function checkpointDb(target?: DatabaseSync | null): void {
+  if (target !== undefined) {
+    if (target) checkpointDbHandle(target);
+    return;
+  }
+  defaultManager.checkpoint();
 }
 
 function enableWalWithRetry(database: DatabaseSync, maxAttempts: number = 25): void {

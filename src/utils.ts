@@ -155,12 +155,15 @@ export function extractDedupExtraKey(message: any): string {
 /**
  * Convert a Pi SessionEntry that contributes visible conversation context
  * (`message`, `custom_message`, or `branch_summary`) into a storable AgentMessage-like object.
- * Returns null for non-context metadata entries (model_change, label, compaction, etc.).
+ * Excludes transcript-internal `system` / `compactionSummary` checkpoints and non-context metadata.
  */
 export function sessionEntryToStorableMessage(entry: any): any | null {
   if (!entry || !entry.id) return null;
 
   if (entry.type === "message" && entry.message && entry.message.role) {
+    if (entry.message.role === "system" || entry.message.role === "compactionSummary") {
+      return null;
+    }
     return entry.message;
   }
 
@@ -191,6 +194,31 @@ export function sessionEntryToStorableMessage(entry: any): any | null {
   }
 
   return null;
+}
+
+/**
+ * Apply a Pi 1.10+ `context_edit` replacement payload to a storable message,
+ * matching Pi's `projectContextEntry()` semantics 1:1.
+ */
+export function applyContextEditToMessage(
+  message: any,
+  replacement: { content: unknown },
+): any {
+  if (!message || !message.role) return message;
+  if (
+    message.role !== "user" &&
+    message.role !== "assistant" &&
+    message.role !== "toolResult" &&
+    message.role !== "custom"
+  ) {
+    return message;
+  }
+  const content =
+    (message.role === "assistant" || message.role === "toolResult") &&
+    typeof replacement.content === "string"
+      ? [{ type: "text", text: replacement.content }]
+      : replacement.content;
+  return { ...message, content };
 }
 
 // ── Safe timeout-enforced RegExp execution (ReDoS protection via node:vm) ──

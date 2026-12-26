@@ -20,4 +20,5 @@ export {
   Key,
   matchesKey,
   truncateToWidth,
+  visibleWidth,
 } from "@earendil-works/pi-tui";

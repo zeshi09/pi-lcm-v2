@@ -7,19 +7,19 @@
 
 import type { LcmConfig } from "./config.js";
 import type { LcmStats } from "./db/store.js";
-import { Key, matchesKey, truncateToWidth } from "./host.js";
+import { Key, matchesKey, truncateToWidth, visibleWidth } from "./host.js";
 import type { SettingsScope } from "./settings.js";
 
 const dim = (s: string) => `\x1b[2m${s}\x1b[22m`;
 const bold = (s: string) => `\x1b[1m${s}\x1b[22m`;
 const green = (s: string) => `\x1b[32m${s}\x1b[39m`;
 const cyan = (s: string) => `\x1b[36m${s}\x1b[39m`;
+const yellow = (s: string) => `\x1b[33m${s}\x1b[39m`;
 const red = (s: string) => `\x1b[31m${s}\x1b[39m`;
 const border = (s: string) => `\x1b[2m\x1b[36m${s}\x1b[39m\x1b[22m`;
 
-const ANSI_RE = /\x1b\[[0-9;]*m/g;
 function visLen(s: string): number {
-  return s.replace(ANSI_RE, "").length;
+  return visibleWidth(s);
 }
 
 function padRightVisible(s: string, width: number): string {
@@ -62,6 +62,7 @@ export interface LcmPanelDeps {
   scope: SettingsScope;
   cwd: string;
   projectTrusted: boolean;
+  hasProjectSettings?: boolean;
   stats: LcmStats | null;
   save: (config: LcmConfig, scope: SettingsScope, cwd: string) => void;
 }
@@ -90,15 +91,19 @@ export class LcmSettingsPanel {
       `${border("│")} ${padRightVisible(content, innerW)} ${border("│")}`;
     const divider = () => border(`├${"─".repeat(boxW - 2)}┤`);
 
-    // Top border with title & live stats badge
+    // Top border with title & live stats badge (strictly bounded to boxW)
     const titleText = ` ${bold("pi-lcm-v2")} ${dim("settings")} `;
-    const statsText = stats ? ` ${dim(`${stats.messages}msg/${stats.summaries}sum D${stats.maxDepth}`)} ` : "";
+    const rawStatsText = stats
+      ? ` ${dim(`${stats.messages}msg/${stats.summaries}sum D${stats.maxDepth}`)} `
+      : "";
+    const statsText =
+      rawStatsText && 4 + visLen(titleText) + 1 + visLen(rawStatsText) <= boxW ? rawStatsText : "";
     const topFill = Math.max(1, boxW - 4 - visLen(titleText) - visLen(statsText));
     const topBorder =
       border("╭─") + titleText + border("─".repeat(topFill)) + statsText + border("─╮");
 
-    // Bottom border with keybinding legend
-    const footerText = ` ${dim("enter toggle · ←/→ adjust · esc close")} `;
+    // Bottom border with keybinding legend (strictly bounded to boxW)
+    const footerText = truncateToWidth(` ${dim("enter toggle · ←/→ adjust · esc close")} `, boxW - 4);
     const bottomFill = Math.max(1, boxW - 3 - visLen(footerText));
     const bottomBorder =
       border("╰─") + footerText + border("─".repeat(bottomFill) + "╯");
@@ -110,10 +115,16 @@ export class LcmSettingsPanel {
     const scopeSel = this.row === SCOPE_ROW;
     const scopePfx = scopeSel ? cyan("▸ ") : "  ";
     const scopeLabel = (scopeSel ? bold("Scope") : "Scope") + " ".repeat(Math.max(1, lw - 5));
-    const scopeVal = scope === "project" ? green("Project") : cyan("Global");
+    const projectOverrideActive = scope === "global" && Boolean(this.deps.hasProjectSettings);
+    const scopeVal =
+      scope === "project"
+        ? green("Project")
+        : projectOverrideActive
+          ? `${cyan("Global")} ${yellow("[.pi override]")}`
+          : cyan("Global");
     const scopeHint = scopeSel
       ? this.deps.projectTrusted
-        ? dim("  [enter]")
+        ? dim("  [enter/←/→]")
         : dim("  [untrusted project]")
       : "";
     lines.push(rowLine(`${scopePfx}${scopeLabel}${scopeVal}${scopeHint}`));
@@ -122,8 +133,10 @@ export class LcmSettingsPanel {
     // Setting rows
     let activeDescription =
       scope === "project"
-        ? "Saved to .pi/settings.json for this project"
-        : "Saved to ~/.pi/agent/settings.json globally";
+        ? "Save target: .pi/settings.json for this project"
+        : projectOverrideActive
+          ? "Global target — active .pi/settings.json override takes priority here"
+          : "Save target: ~/.pi/agent/settings.json globally";
 
     for (let i = 0; i < ROWS.length; i++) {
       const s = ROWS[i]!;
@@ -170,11 +183,7 @@ export class LcmSettingsPanel {
 
     if (matchesKey(data, Key.enter)) {
       if (this.row === SCOPE_ROW) {
-        if (this.deps.scope === "global" && !this.deps.projectTrusted) {
-          return;
-        }
-        this.deps.scope = this.deps.scope === "project" ? "global" : "project";
-        this.save();
+        this.toggleScope();
       } else {
         const s = ROWS[this.row - FIRST_SETTING_ROW];
         if (s?.type === "boolean") {
@@ -189,7 +198,10 @@ export class LcmSettingsPanel {
     }
 
     if (matchesKey(data, Key.left) || matchesKey(data, Key.right)) {
-      if (this.row >= FIRST_SETTING_ROW) {
+      if (this.row === SCOPE_ROW) {
+        this.toggleScope();
+        this.invalidate();
+      } else if (this.row >= FIRST_SETTING_ROW) {
         const s = ROWS[this.row - FIRST_SETTING_ROW];
         if (s?.type === "number") {
           this.adjust(s, matchesKey(data, Key.left) ? -1 : 1);
@@ -197,6 +209,14 @@ export class LcmSettingsPanel {
         }
       }
     }
+  }
+
+  private toggleScope(): void {
+    // Switching target scope must NOT write to disk until a setting value is actually modified.
+    if (this.deps.scope === "global" && !this.deps.projectTrusted) {
+      return;
+    }
+    this.deps.scope = this.deps.scope === "project" ? "global" : "project";
   }
 
   invalidate(): void {
@@ -214,6 +234,9 @@ export class LcmSettingsPanel {
   }
 
   private save(): void {
+    if (this.deps.scope === "project") {
+      this.deps.hasProjectSettings = true;
+    }
     this.deps.save(this.deps.config, this.deps.scope, this.deps.cwd);
   }
 

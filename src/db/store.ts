@@ -13,6 +13,7 @@ import {
   RegexTimeoutError,
   sanitizeFtsQuery,
   sessionEntryToStorableMessage,
+  applyContextEditToMessage,
 } from "../utils.js";
 import { hasFts5, computeDedupHash } from "./schema.js";
 import {
@@ -146,6 +147,12 @@ export class LcmStore {
     );
   }
 
+  private touchConversation(conversationId: string): void {
+    this.db
+      .prepare("UPDATE conversations SET updated_at = ? WHERE id = ?")
+      .run(new Date().toISOString(), conversationId);
+  }
+
   // ── Messages ────────────────────────────────────────────────────
 
   /**
@@ -156,6 +163,7 @@ export class LcmStore {
    */
   appendMessage(conversationId: string, entryId: string | null, message: any): StoredMessage | null {
     if (!message || !message.role) return null;
+    if (message.role === "system" || message.role === "compactionSummary") return null;
 
     const normalizedEntryId = entryId ?? null;
     const contentText = extractSearchableText(message);
@@ -165,6 +173,8 @@ export class LcmStore {
     const timestamp = typeof message.timestamp === "number" ? message.timestamp : Date.now();
     const extraKey = extractDedupExtraKey(message);
     const dedupHash = computeDedupHash(message.role, timestamp, contentText, extraKey);
+
+    let effectiveDedupHash = dedupHash;
 
     return withTransaction(this.db, () => {
       // 1. Primary dedup by entry_id when known
@@ -176,9 +186,16 @@ export class LcmStore {
         );
         if (byEntry) {
           if (byEntry.content_text !== contentText) {
+            const updateHash = computeDedupHash(
+              message.role,
+              timestamp,
+              contentText,
+              `${extraKey}|entry:${normalizedEntryId}`,
+            );
             this.db
               .prepare("UPDATE messages SET content_text = ?, content_json = ?, token_estimate = ?, dedup_hash = ? WHERE id = ?")
-              .run(...normalizeParams([contentText, contentJson, tokenEst, dedupHash, byEntry.id]));
+              .run(...normalizeParams([contentText, contentJson, tokenEst, updateHash, byEntry.id]));
+            this.touchConversation(conversationId);
           }
           return null; // Already persisted
         }
@@ -194,40 +211,56 @@ export class LcmStore {
             this.db
               .prepare("UPDATE messages SET entry_id = ? WHERE id = ?")
               .run(normalizedEntryId, byHash.id);
+            this.touchConversation(conversationId);
+            return null; // Deduped and linked
           }
-          return null; // Deduped and linked
-        }
-
-        // Reconcile unlinked message_end row whose content was later mutated/redacted
-        // before being persisted to the session branch (same role + timestamp + tool_name).
-        const unlinkedCandidate = toPlainRow<StoredMessage>(
-          this.db
-            .prepare(
-              `SELECT * FROM messages
-               WHERE conversation_id = ? AND entry_id IS NULL AND role = ? AND timestamp = ?
-                 AND (tool_name IS ? OR (tool_name IS NULL AND ? IS NULL))
-               ORDER BY seq DESC LIMIT 1`,
-            )
-            .get(...normalizeParams([conversationId, message.role, timestamp, toolName, toolName])),
-        );
-        if (unlinkedCandidate) {
-          this.db
-            .prepare(
-              `UPDATE messages
-               SET entry_id = ?, content_text = ?, content_json = ?, token_estimate = ?, dedup_hash = ?
-               WHERE id = ?`,
-            )
-            .run(
-              ...normalizeParams([
-                normalizedEntryId,
-                contentText,
-                contentJson,
-                tokenEst,
-                dedupHash,
-                unlinkedCandidate.id,
-              ]),
+          // Another distinct SessionEntry already owns this hash (e.g. two identical messages or
+          // two context_edit redactions in the same millisecond) — disambiguate by entry_id.
+          effectiveDedupHash = computeDedupHash(
+            message.role,
+            timestamp,
+            contentText,
+            `${extraKey}|entry:${normalizedEntryId}`,
+          );
+        } else {
+          // Reconcile unlinked message_end row whose content was later mutated/redacted
+          // before being persisted to the session branch (same role + timestamp + tool_name).
+          const unlinkedCandidate = toPlainRow<StoredMessage>(
+            this.db
+              .prepare(
+                `SELECT * FROM messages
+                 WHERE conversation_id = ? AND entry_id IS NULL AND role = ? AND timestamp = ?
+                   AND (tool_name IS ? OR (tool_name IS NULL AND ? IS NULL))
+                 ORDER BY seq DESC LIMIT 1`,
+              )
+              .get(...normalizeParams([conversationId, message.role, timestamp, toolName, toolName])),
+          );
+          if (unlinkedCandidate) {
+            const updateHash = computeDedupHash(
+              message.role,
+              timestamp,
+              contentText,
+              `${extraKey}|entry:${normalizedEntryId}`,
             );
-          return null;
+            this.db
+              .prepare(
+                `UPDATE messages
+                 SET entry_id = ?, content_text = ?, content_json = ?, token_estimate = ?, dedup_hash = ?
+                 WHERE id = ?`,
+              )
+              .run(
+                ...normalizeParams([
+                  normalizedEntryId,
+                  contentText,
+                  contentJson,
+                  tokenEst,
+                  updateHash,
+                  unlinkedCandidate.id,
+                ]),
+              );
+            this.touchConversation(conversationId);
+            return null;
+          }
         }
       }
 
@@ -254,11 +287,13 @@ export class LcmStore {
             tokenEst,
             timestamp,
             conversationId,
-            dedupHash,
+            effectiveDedupHash,
           ]),
         );
 
       if (Number(result.changes) === 0) return null;
+
+      this.touchConversation(conversationId);
 
       const row = toPlainRow<{ seq: number }>(
         this.db.prepare("SELECT seq FROM messages WHERE id = ?").get(id),
@@ -283,18 +318,122 @@ export class LcmStore {
 
   /**
    * Synchronize all context-producing entries (`message`, `custom_message`, `branch_summary`)
-   * on the active session branch into the store, ensuring canonical `entry_id` is populated.
+   * and `context_edit` replacements/omissions on the active session branch into the store.
+   * Pre-resolves `context_edit` targets present in the same batch so redacted content never
+   * touches disk even transiently, and updates earlier stored rows for incremental `context_edit` slices.
    */
   syncBranchEntries(conversationId: string, branchEntries: SessionEntry[]): void {
     if (!branchEntries || branchEntries.length === 0) return;
+
+    const editsByTarget = new Map<string, { content: unknown } | null>();
+    const storableIdsInBatch = new Set<string>();
+
+    for (const entry of branchEntries) {
+      if (entry?.type === "context_edit" && typeof entry.targetId === "string" && entry.targetId) {
+        editsByTarget.set(entry.targetId, entry.replacement ?? null);
+      } else if (entry?.id && sessionEntryToStorableMessage(entry) !== null) {
+        storableIdsInBatch.add(entry.id);
+      }
+    }
+
     withTransaction(this.db, () => {
       for (const entry of branchEntries) {
         const msg = sessionEntryToStorableMessage(entry);
-        if (msg && entry.id) {
-          this.appendMessage(conversationId, entry.id, msg);
+        if (!msg || !entry.id) continue;
+
+        if (editsByTarget.has(entry.id)) {
+          const edit = editsByTarget.get(entry.id);
+          if (edit === null) {
+            this.omitStoredEntry(conversationId, entry.id);
+            continue;
+          }
+          if (edit !== undefined) {
+            this.appendMessage(conversationId, entry.id, applyContextEditToMessage(msg, edit));
+            continue;
+          }
         }
+
+        this.appendMessage(conversationId, entry.id, msg);
+      }
+
+      // Apply incremental context_edit entries targeting rows synced on earlier turns
+      for (const [targetId, edit] of editsByTarget) {
+        if (storableIdsInBatch.has(targetId)) continue;
+        this.applyContextEditToStoredEntry(conversationId, targetId, edit);
       }
     });
+  }
+
+  private omitStoredEntry(conversationId: string, entryId: string): void {
+    const existing = toPlainRow<StoredMessage>(
+      this.db
+        .prepare("SELECT * FROM messages WHERE conversation_id = ? AND entry_id = ?")
+        .get(conversationId, entryId),
+    );
+    if (!existing) return;
+
+    const linked = this.db
+      .prepare("SELECT 1 FROM summary_sources WHERE source_type = 'message' AND source_id = ? LIMIT 1")
+      .get(existing.id);
+
+    if (!linked) {
+      this.db.prepare("DELETE FROM messages WHERE id = ?").run(existing.id);
+    } else {
+      const scrubbed = { role: existing.role, content: "", timestamp: existing.timestamp };
+      const dedupHash = computeDedupHash(existing.role, existing.timestamp, "", `omitted:${existing.id}`);
+      this.db
+        .prepare(
+          "UPDATE messages SET content_text = '', content_json = ?, token_estimate = 1, dedup_hash = ? WHERE id = ?",
+        )
+        .run(...normalizeParams([JSON.stringify(scrubbed), dedupHash, existing.id]));
+    }
+    this.touchConversation(conversationId);
+  }
+
+  private applyContextEditToStoredEntry(
+    conversationId: string,
+    targetId: string,
+    replacement: { content: unknown } | null,
+  ): void {
+    if (replacement === null) {
+      this.omitStoredEntry(conversationId, targetId);
+      return;
+    }
+
+    const existing = toPlainRow<StoredMessage>(
+      this.db
+        .prepare("SELECT * FROM messages WHERE conversation_id = ? AND entry_id = ?")
+        .get(conversationId, targetId),
+    );
+    if (!existing) return;
+
+    let parsed: any;
+    try {
+      parsed = JSON.parse(existing.content_json);
+    } catch {
+      parsed = { role: existing.role, content: existing.content_text, timestamp: existing.timestamp };
+    }
+
+    const edited = applyContextEditToMessage(parsed, replacement);
+    const contentText = extractSearchableText(edited);
+    const contentJson = JSON.stringify(edited);
+    const tokenEst = Math.max(1, estimateTokens(contentText));
+    const extraKey = extractDedupExtraKey(edited);
+    const dedupHash = computeDedupHash(
+      existing.role,
+      existing.timestamp,
+      contentText,
+      `${extraKey}|entry:${existing.entry_id ?? existing.id}`,
+    );
+
+    if (existing.content_text !== contentText || existing.content_json !== contentJson) {
+      this.db
+        .prepare(
+          "UPDATE messages SET content_text = ?, content_json = ?, token_estimate = ?, dedup_hash = ? WHERE id = ?",
+        )
+        .run(...normalizeParams([contentText, contentJson, tokenEst, dedupHash, existing.id]));
+      this.touchConversation(conversationId);
+    }
   }
 
   /**
@@ -757,12 +896,46 @@ export class LcmStore {
 
   searchSummaries(conversationId: string, query: string, limit: number = 20): Summary[] {
     if (!query?.trim()) return [];
-    const escaped = query.replace(/\\/g, "\\\\").replace(/%/g, "\\%").replace(/_/g, "\\_");
-    return toPlainRows<Summary>(
+    const clampedLimit = Math.min(Math.max(1, limit), 100);
+    const tokens = query
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean)
+      .slice(0, 16);
+    if (tokens.length === 0) return [];
+
+    // SQLite's built-in LIKE is case-insensitive only for ASCII characters.
+    // For ASCII-only token queries, filter directly in SQL; for Unicode/Cyrillic queries,
+    // apply full Unicode case-folding over the conversation's summaries.
+    if (/^[\x00-\x7f]+$/.test(query)) {
+      const clauses = tokens.map(() => "text LIKE ? ESCAPE '\\'").join(" AND ");
+      const likeParams = tokens.map(
+        (tok) => `%${tok.replace(/\\/g, "\\\\").replace(/%/g, "\\%").replace(/_/g, "\\_")}%`,
+      );
+      return toPlainRows<Summary>(
+        this.db
+          .prepare(
+            `SELECT * FROM summaries WHERE conversation_id = ? AND ${clauses} ORDER BY created_at DESC LIMIT ?`,
+          )
+          .all(...normalizeParams([conversationId, ...likeParams, clampedLimit])),
+      );
+    }
+
+    const lowerTokens = tokens.map((t) => t.toLowerCase());
+    const all = toPlainRows<Summary>(
       this.db
-        .prepare("SELECT * FROM summaries WHERE conversation_id = ? AND text LIKE ? ESCAPE '\\' ORDER BY created_at DESC LIMIT ?")
-        .all(conversationId, `%${escaped}%`, Math.min(limit, 100)),
+        .prepare("SELECT * FROM summaries WHERE conversation_id = ? ORDER BY created_at DESC")
+        .all(conversationId),
     );
+    const matches: Summary[] = [];
+    for (const s of all) {
+      const lowerText = s.text.toLowerCase();
+      if (lowerTokens.every((tok) => lowerText.includes(tok))) {
+        matches.push(s);
+        if (matches.length >= clampedLimit) break;
+      }
+    }
+    return matches;
   }
 
   private enrichWithSummaryInfo(results: SearchResult[]): SearchResult[] {
@@ -822,6 +995,7 @@ export class LcmStore {
       for (let i = 0; i < sources.length; i++) {
         insertSource.run(id, sources[i]!.source_type, sources[i]!.source_id, i);
       }
+      this.touchConversation(conversationId);
     });
 
     return {

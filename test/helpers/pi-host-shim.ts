@@ -135,6 +135,56 @@ export function matchesKey(data: string, key: string): boolean {
   return data === key;
 }
 
+const ANSI_STRIP_RE = /\x1b\[[0-9;]*[a-zA-Z]|\x1b\][^\x07]*\x07/g;
+
+function codePointWidth(cp: number): number {
+  if (cp < 0x20 || (cp >= 0x7f && cp < 0xa0)) return 0;
+  // Wide CJK, Hangul, Fullwidth, and Emoji ranges
+  if (
+    (cp >= 0x1100 && cp <= 0x115f) ||
+    (cp >= 0x2e80 && cp <= 0xa4cf && cp !== 0x303f) ||
+    (cp >= 0xac00 && cp <= 0xd7a3) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xfe10 && cp <= 0xfe6f) ||
+    (cp >= 0xff00 && cp <= 0xff60) ||
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    (cp >= 0x1f300 && cp <= 0x1faff)
+  ) {
+    return 2;
+  }
+  return 1;
+}
+
+export function visibleWidth(text: string): number {
+  const clean = text.replace(ANSI_STRIP_RE, "");
+  let w = 0;
+  for (const ch of clean) {
+    w += codePointWidth(ch.codePointAt(0)!);
+  }
+  return w;
+}
+
 export function truncateToWidth(text: string, width: number): string {
-  return text.length > width ? text.slice(0, width) : text;
+  if (visibleWidth(text) <= width) return text;
+  let out = "";
+  let col = 0;
+  let i = 0;
+  while (i < text.length) {
+    if (text.charCodeAt(i) === 0x1b && text[i + 1] === "[") {
+      const m = text.slice(i).match(/^\x1b\[[0-9;]*[a-zA-Z]/);
+      if (m) {
+        out += m[0];
+        i += m[0].length;
+        continue;
+      }
+    }
+    const cp = text.codePointAt(i)!;
+    const ch = String.fromCodePoint(cp);
+    const cw = codePointWidth(cp);
+    if (col + cw > width) break;
+    out += ch;
+    col += cw;
+    i += ch.length;
+  }
+  return out;
 }
