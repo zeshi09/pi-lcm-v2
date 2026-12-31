@@ -2,6 +2,12 @@
 
 All notable changes to `pi-lcm-v2` are documented in this file.
 
+## [0.2.6] — 2026-12-31
+
+### Improved
+- **Token-based tail chunk merging & rebalancing**: `chunkMessages()` now merges or rebalances any small residual tail (`<= 45%` of `leafChunkTokens`, regardless of message count) into the previous chunk within 20% slack (respecting `maxSafeChunkTokens`) or splits the final two chunks evenly, avoiding wasteful extra `D0` LLM calls on 3–5 message tails.
+- **Active-frontier-first Drill-Down budget**: `assembleSummary()` now reserves guaranteed Phase 1 `### Summary IDs for Drill-Down` tokens strictly for active frontier nodes (preventing already-consumed `D0`/`D1` nodes from stealing narrative budget), and caps optional Phase 4 consumed nodes at 8 lines / 350 tokens.
+
 ## [0.2.5] — 2026-12-26
 
 ### Fixed
