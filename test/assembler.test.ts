@@ -139,4 +139,77 @@ describe("assembleSummary (active DAG frontier + guaranteed Drill-Down budget)",
     expect(out).toContain("### Current Task");
     expect(out).toContain("Migrate the SQLite driver to node:sqlite");
   });
+
+  it("does not let already-consumed D0/D1 nodes steal narrative budget or bloat Drill-Down", () => {
+    // Create 30 consumed D0s -> 5 D1s -> 1 D2 + 2 unconsumed D0s (mirrors a long 1-hour session)
+    const d1Ids: string[] = [];
+    for (let g = 0; g < 5; g++) {
+      const childRefs = [];
+      for (let k = 0; k < 6; k++) {
+        const idx = g * 6 + k;
+        const d0 = store.createSummary(
+          conversationId,
+          0,
+          `Consumed leaf summary #${idx} covering routine step ${idx} in module_${idx}.ts.`,
+          [],
+          { messageRange: { from: idx * 20, to: idx * 20 + 19 } },
+        );
+        childRefs.push({ source_type: "summary" as const, source_id: d0.id });
+      }
+      const d1 = store.createSummary(
+        conversationId,
+        1,
+        `Consumed D1 group ${g} summarizing modules ${g * 6}..${g * 6 + 5}.`,
+        childRefs,
+        { messageRange: { from: g * 120, to: g * 120 + 119 } },
+      );
+      d1Ids.push(d1.id);
+    }
+
+    const d2Text =
+      "High-level D2 narrative covering the entire first five phases. " +
+      "Critical architectural details and remaining blockers preserved cleanly. ".repeat(25);
+    const d2 = store.createSummary(
+      conversationId,
+      2,
+      d2Text,
+      d1Ids.map((id) => ({ source_type: "summary" as const, source_id: id })),
+      { messageRange: { from: 0, to: 599 } },
+    );
+    const leafA = store.createSummary(
+      conversationId,
+      0,
+      "Active unconsumed leaf A with recent implementation details. ".repeat(18),
+      [],
+      { messageRange: { from: 600, to: 625 } },
+    );
+    const leafB = store.createSummary(
+      conversationId,
+      0,
+      "Active unconsumed leaf B with final verification steps. ".repeat(18),
+      [],
+      { messageRange: { from: 626, to: 640 } },
+    );
+
+    // Tight budget that fits the 3 active frontier narratives (~1200 tok) + active Drill-Down (~120 tok),
+    // but would truncate narrative if Phase 1 reserved 25%+ for 35 consumed nodes.
+    const outTight = assembleSummary(store, conversationId, 1600);
+    expect(outTight).not.toContain("[truncated; call lcm_expand");
+    const drillTight = outTight.split("### Summary IDs for Drill-Down")[1]!;
+    expect(drillTight).toContain(d2.id);
+    expect(drillTight).toContain(leafA.id);
+    expect(drillTight).toContain(leafB.id);
+
+    // Generous budget (8000 tok): Phase 4 must cap extra consumed Drill-Down lines (<= 8 extra),
+    // never dumping all 35 consumed D0/D1 nodes into the summary.
+    const outWide = assembleSummary(store, conversationId, 8000);
+    const drillWideLines = outWide
+      .split("### Summary IDs for Drill-Down")[1]!
+      .trim()
+      .split("\n")
+      .filter((l) => l.startsWith("- "));
+    // 3 active frontier + at most 8 extra consumed nodes = <= 11 lines (vs 38 previously)
+    expect(drillWideLines.length).toBeLessThanOrEqual(11);
+    expect(drillWideLines.length).toBeGreaterThanOrEqual(3);
+  });
 });

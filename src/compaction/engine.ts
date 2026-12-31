@@ -526,9 +526,9 @@ export class CompactionEngine {
       chunkTokens.push(tokens);
     }
 
-    // Avoid firing an entire LLM call on a tiny 1-2 message residual tail (e.g. a single trailing toolResult):
-    // 1. Merge into the previous chunk if combined size fits within 18% slack (and active window ceiling).
-    // 2. Otherwise rebalance the final two chunks evenly so both contain >= 2 messages and <= tokenBudget.
+    // Avoid firing an entire LLM call on a small residual tail (<= 45% of chunk budget):
+    // 1. Merge into the previous chunk if combined size fits within 20% slack (and active window ceiling).
+    // 2. Otherwise rebalance the final two chunks evenly so neither is a tiny residual tail.
     if (chunks.length >= 2) {
       const tailIdx = chunks.length - 1;
       const prevIdx = chunks.length - 2;
@@ -537,10 +537,10 @@ export class CompactionEngine {
       const tailToks = chunkTokens[tailIdx]!;
       const prevToks = chunkTokens[prevIdx]!;
 
-      if (tail.length <= 2 && tailToks <= Math.floor(tokenBudget * 0.45)) {
+      if (tailToks <= Math.floor(tokenBudget * 0.45)) {
         const mergeCeiling = Math.min(
           maxSafeChunkTokens ?? Infinity,
-          Math.floor(tokenBudget * 1.18),
+          Math.floor(tokenBudget * 1.2),
         );
         if (prevToks + tailToks <= mergeCeiling) {
           prev.push(...tail);

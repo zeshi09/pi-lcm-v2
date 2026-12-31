@@ -133,8 +133,11 @@ export function assembleSummary(
     range: store.getSummaryMessageRange(summary.id, summary),
   }));
 
-  // Build ordered list for Drill-Down: active frontier (newest first), then older consumed nodes
+  // Build ordered lists for Drill-Down:
+  // - Primary (guaranteed in Phase 1): active frontier nodes (newest first)
+  // - Secondary (optional in Phase 4 when narrative has spare budget): top consumed nodes (D1+ first), capped
   const frontierIds = new Set(frontier.map((f) => f.summary.id));
+  const frontierDrillDown: FrontierNode[] = [...frontier].reverse();
   const extraSummaries = store
     .getAllSummaries(conversationId, 100)
     .filter(
@@ -147,8 +150,6 @@ export function assembleSummary(
       range: store.getSummaryMessageRange(summary.id, summary),
     }));
 
-  const drillDownCandidates: FrontierNode[] = [...[...frontier].reverse(), ...extraSummaries];
-
   const headerLines = [
     "## Conversation History (Lossless Context Management)",
     `${stats.messages} messages stored | ${stats.summaries} summaries | DAG depth ${stats.maxDepth}`,
@@ -160,10 +161,10 @@ export function assembleSummary(
   const safeMaxTokens = Math.max(headerTokens + 60, maxTokens);
   const remainingAfterHeader = Math.max(40, safeMaxTokens - headerTokens);
 
-  // ── Phase 1: Reserve guaranteed token budget for Drill-Down IDs ──
+  // ── Phase 1: Reserve guaranteed token budget ONLY for active frontier Drill-Down IDs ──
   const drillDownHeader = "### Summary IDs for Drill-Down";
   const drillDownHeaderTokens = estimateTokens(drillDownHeader) + 4;
-  const firstLine = formatDrillDownLine(drillDownCandidates[0]!);
+  const firstLine = formatDrillDownLine(frontierDrillDown[0]!);
   const minDrillDownNeeded = drillDownHeaderTokens + estimateTokens(firstLine) + 4;
 
   const targetReserve = Math.min(
@@ -175,21 +176,21 @@ export function assembleSummary(
     Math.max(minDrillDownNeeded, targetReserve),
   );
 
-  // Select guaranteed drill-down lines upfront so we know exact minimum reservation
+  // Select guaranteed active-frontier drill-down lines upfront so consumed nodes never steal narrative budget
   const drillDownLines: string[] = [drillDownHeader];
   let drillDownTokensUsed = drillDownHeaderTokens;
-  let nextCandidateIdx = 0;
+  let nextFrontierIdx = 0;
 
-  while (nextCandidateIdx < drillDownCandidates.length) {
-    const line = formatDrillDownLine(drillDownCandidates[nextCandidateIdx]!);
+  while (nextFrontierIdx < frontierDrillDown.length) {
+    const line = formatDrillDownLine(frontierDrillDown[nextFrontierIdx]!);
     const lineTokens = estimateTokens(line) + 1;
     // Always include at least the very first node even under extreme tiny maxTokens
-    if (nextCandidateIdx > 0 && drillDownTokensUsed + lineTokens > guaranteedDrillDownBudget) {
+    if (nextFrontierIdx > 0 && drillDownTokensUsed + lineTokens > guaranteedDrillDownBudget) {
       break;
     }
     drillDownLines.push(line);
     drillDownTokensUsed += lineTokens;
-    nextCandidateIdx++;
+    nextFrontierIdx++;
   }
 
   let remainingNarrativeBudget = Math.max(0, safeMaxTokens - headerTokens - drillDownTokensUsed);
@@ -290,14 +291,38 @@ export function assembleSummary(
   }
 
   // ── Phase 4: Donate leftover narrative budget back to Drill-Down IDs ──
-  if (remainingNarrativeBudget > 16 && nextCandidateIdx < drillDownCandidates.length) {
-    while (nextCandidateIdx < drillDownCandidates.length) {
-      const line = formatDrillDownLine(drillDownCandidates[nextCandidateIdx]!);
+  // 4a. Finish any remaining active-frontier nodes that exceeded Phase 1 reserve
+  if (remainingNarrativeBudget > 16 && nextFrontierIdx < frontierDrillDown.length) {
+    while (nextFrontierIdx < frontierDrillDown.length) {
+      const line = formatDrillDownLine(frontierDrillDown[nextFrontierIdx]!);
       const lineTokens = estimateTokens(line) + 1;
       if (lineTokens > remainingNarrativeBudget) break;
       drillDownLines.push(line);
       remainingNarrativeBudget -= lineTokens;
-      nextCandidateIdx++;
+      nextFrontierIdx++;
+    }
+  }
+
+  // 4b. Optionally include up to a bounded cap of top consumed nodes (D1+ first) when spare budget remains
+  const MAX_EXTRA_DRILLDOWN_LINES = 8;
+  const MAX_EXTRA_DRILLDOWN_TOKENS = 350;
+  if (remainingNarrativeBudget > 16 && extraSummaries.length > 0) {
+    let extraLinesAdded = 0;
+    let extraTokensAdded = 0;
+    for (const node of extraSummaries) {
+      if (extraLinesAdded >= MAX_EXTRA_DRILLDOWN_LINES) break;
+      const line = formatDrillDownLine(node);
+      const lineTokens = estimateTokens(line) + 1;
+      if (
+        lineTokens > remainingNarrativeBudget ||
+        extraTokensAdded + lineTokens > MAX_EXTRA_DRILLDOWN_TOKENS
+      ) {
+        break;
+      }
+      drillDownLines.push(line);
+      remainingNarrativeBudget -= lineTokens;
+      extraTokensAdded += lineTokens;
+      extraLinesAdded++;
     }
   }
 

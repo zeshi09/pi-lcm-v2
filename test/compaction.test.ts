@@ -182,4 +182,106 @@ describe("CompactionEngine", () => {
     expect(r2!.summary).toBeTruthy();
     expect(summarizeCalls).toBe(r1!.chunksCreated);
   });
+
+  it("merges a small 4-message residual tail (<=45% budget) into the previous chunk when within 20% slack", async () => {
+    // Each message is ~85 tokens; budget = 1000 tokens.
+    // 11 msgs (~935 tok) fill chunk 0; 2 more (~170 tok) or 4 small msgs (~160 tok) form a small tail
+    // whose combined size (~1095 tok) fits within 1.2 * 1000 = 1200 tok -> must merge into 1 chunk!
+    const entryIds: string[] = [];
+    for (let i = 0; i < 11; i++) {
+      const eid = `big-${i}`;
+      entryIds.push(eid);
+      store.appendMessage(conversationId, eid, {
+        role: i % 2 === 0 ? "user" : "assistant",
+        content: `Chunk zero message ${i}: ` + "alpha beta gamma delta ".repeat(12),
+        timestamp: 1000 + i * 100,
+      });
+    }
+    for (let i = 0; i < 4; i++) {
+      const eid = `tail-${i}`;
+      entryIds.push(eid);
+      store.appendMessage(conversationId, eid, {
+        role: i % 2 === 0 ? "user" : "assistant",
+        content: `Short tail message ${i} with brief status update.`,
+        timestamp: 5000 + i * 100,
+      });
+    }
+
+    const engine = new CompactionEngine(store, {
+      ...config,
+      leafChunkTokens: 1000,
+      condensationThreshold: 6,
+    });
+
+    let calls = 0;
+    const res = await engine.compact(
+      conversationId,
+      {
+        summarize: async () => {
+          calls++;
+          return `Merged summary ${calls}`;
+        },
+        notify: () => {},
+      },
+      undefined,
+      { targetEntryIds: entryIds },
+    );
+
+    expect(res).not.toBeNull();
+    expect(calls).toBe(1);
+    expect(res!.chunksCreated).toBe(1);
+    expect(store.getSummariesByDepth(conversationId, 0)).toHaveLength(1);
+  });
+
+  it("rebalances a 4-message residual tail evenly when merging would exceed 20% slack", async () => {
+    // Budget = 600 tokens (1.2x = 720).
+    // 6 messages of ~100 tok (~600 tok) + 4 messages of ~60 tok (~240 tok, 40% of budget):
+    // 600 + 240 = 840 > 720 (cannot merge), so must rebalance into two roughly balanced chunks (~420 + ~420)
+    // rather than leaving a tiny 240-token tail!
+    const entryIds: string[] = [];
+    for (let i = 0; i < 6; i++) {
+      const eid = `p-${i}`;
+      entryIds.push(eid);
+      store.appendMessage(conversationId, eid, {
+        role: i % 2 === 0 ? "user" : "assistant",
+        content: `Prev chunk message ${i}: ` + "implementation detail ".repeat(14),
+        timestamp: 1000 + i * 100,
+      });
+    }
+    for (let i = 0; i < 4; i++) {
+      const eid = `t-${i}`;
+      entryIds.push(eid);
+      store.appendMessage(conversationId, eid, {
+        role: i % 2 === 0 ? "user" : "assistant",
+        content: `Tail chunk message ${i}: ` + "verification output ".repeat(8),
+        timestamp: 5000 + i * 100,
+      });
+    }
+
+    const engine = new CompactionEngine(store, {
+      ...config,
+      leafChunkTokens: 600,
+      condensationThreshold: 6,
+    });
+
+    const res = await engine.compact(
+      conversationId,
+      {
+        summarize: async () => "Balanced summary",
+        notify: () => {},
+      },
+      undefined,
+      { targetEntryIds: entryIds },
+    );
+
+    expect(res).not.toBeNull();
+    expect(res!.chunksCreated).toBe(2);
+    const d0 = store.getSummariesByDepth(conversationId, 0);
+    expect(d0).toHaveLength(2);
+    const c0 = store.getSummarySources(d0[0]!.id).length;
+    const c1 = store.getSummarySources(d0[1]!.id).length;
+    expect(c0 + c1).toBe(10);
+    // Rebalanced split gives chunk 1 more than the original 4-message tail (at least 5 messages)
+    expect(c1).toBeGreaterThanOrEqual(5);
+  });
 });
